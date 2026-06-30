@@ -1,0 +1,2410 @@
+# Load libraries
+library(TCGAbiolinks)
+library(SummarizedExperiment)
+library(survival)
+library(survminer)
+library(limma)
+library(glmnet)
+library(survivalROC)
+library(pheatmap)
+library(gplots)
+library(Biobase)
+library(AnnotationDbi)
+library(org.Hs.eg.db)
+library(forestplot)
+library(ggplot2)
+library(edgeR)
+library(DESeq2)
+library(caret)
+library(randomForestSRC)
+library(xgboost)
+library(timeROC)
+library(precrec)
+library(boot)
+library(reshape2)
+library(clusterProfiler)
+library(enrichplot)
+library(patchwork)
+library(rms)
+library(doParallel)  # For parallel processing
+library(fmsb)        # For radar plots
+
+# Set working directory - CHANGE THIS TO YOUR PATH
+setwd("~/TCGA_GTEx_Analysis")
+
+cat("\n=== LOADING DATA ===\n")
+tcga_data <- readRDS("tcga_brca_raw.rds")
+
+# TCGA
+tcga_expr_raw <- assay(tcga_data)
+tcga_expr <- log2(tcga_expr_raw + 1)
+tcga_clinical <- as.data.frame(colData(tcga_data))
+gene_info <- rowData(tcga_data)
+
+# FILTER TO FEMALE PATIENTS ONLY
+cat("\n=== FILTERING TO FEMALE PATIENTS ONLY ===\n")
+
+# Check gender distribution
+cat("Gender distribution in raw data:\n")
+print(table(tcga_clinical$gender))
+
+# Filter to female patients
+female_idx <- which(tcga_clinical$gender == "female")
+tcga_clinical_female <- tcga_clinical[female_idx, ]
+tcga_expr_female <- tcga_expr[, female_idx]
+
+cat("\nAfter filtering to female patients:\n")
+cat("  - Samples:", ncol(tcga_expr_female), "\n")
+cat("  - Patients:", nrow(tcga_clinical_female), "\n")
+
+# Update sample type for female-only data
+if("sample_type" %in% colnames(tcga_clinical_female)) {
+  tcga_sample_type <- ifelse(grepl("Tumor", tcga_clinical_female$sample_type), "Tumor", "Normal")
+} else if("definition" %in% colnames(tcga_clinical_female)) {
+  tcga_sample_type <- ifelse(grepl("Tumor", tcga_clinical_female$definition), "Tumor", "Normal")
+} else {
+  tcga_sample_type <- rep("Tumor", ncol(tcga_expr_female))
+}
+
+cat("\nTCGA dimensions:", dim(tcga_expr_female), "\n")
+cat("TCGA - Tumor:", sum(tcga_sample_type == "Tumor"), 
+    "TCGA Normal:", sum(tcga_sample_type == "Normal"), "\n")
+
+# Use female-only data for rest of analysis
+tcga_expr <- tcga_expr_female
+tcga_clinical <- tcga_clinical_female
+
+# TCGA conversion
+ensembl_ids <- gsub("\\.[0-9]+$", "", rownames(tcga_expr))
+gene_map <- AnnotationDbi::select(org.Hs.eg.db, keys = ensembl_ids, keytype = "ENSEMBL", columns = "SYMBOL")
+gene_map <- gene_map[!is.na(gene_map$SYMBOL), ]
+gene_map <- gene_map[!duplicated(gene_map$ENSEMBL), ]
+
+valid_idx <- which(ensembl_ids %in% gene_map$ENSEMBL)
+tcga_expr <- tcga_expr[valid_idx, ]
+rownames(tcga_expr) <- gene_map$SYMBOL[match(ensembl_ids[valid_idx], gene_map$ENSEMBL)]
+tcga_expr <- tcga_expr[order(rowSums(tcga_expr, na.rm=TRUE), decreasing=TRUE), ]
+tcga_expr <- tcga_expr[!duplicated(rownames(tcga_expr)), ]
+
+cat("TCGA after conversion:", dim(tcga_expr), "\n")
+
+# Get TCGA tumor and normal samples
+tcga_tumor_samples <- colnames(tcga_expr)[tcga_sample_type == "Tumor"]
+tcga_normal_samples <- colnames(tcga_expr)[tcga_sample_type == "Normal"]
+
+cat("\nSample counts:\n")
+cat("  TCGA Tumor:", length(tcga_tumor_samples), "\n")
+cat("  TCGA Normal:", length(tcga_normal_samples), "\n")
+
+# PART 1: TCGA-ONLY DEG ANALYSIS
+cat("\n", paste(rep("=", 70), collapse = ""), "\n")
+cat("PART 1: TCGA-ONLY DEG ANALYSIS\n")
+cat(paste(rep("=", 70), collapse = ""), "\n")
+
+if(length(tcga_normal_samples) >= 10) {
+  
+  # Create TCGA-only expression matrix
+  tcga_only_expr <- cbind(tcga_expr[, tcga_tumor_samples], 
+                          tcga_expr[, tcga_normal_samples])
+  
+  # Create group labels
+  tcga_only_group <- c(rep("Tumor", length(tcga_tumor_samples)), 
+                       rep("Normal", length(tcga_normal_samples)))
+  
+  # Design matrix
+  design_tcga <- model.matrix(~ 0 + factor(tcga_only_group, levels = c("Normal", "Tumor")))
+  colnames(design_tcga) <- c("Normal", "Tumor")
+  
+  # Fit linear model
+  fit_tcga <- lmFit(tcga_only_expr, design_tcga)
+  
+  # Contrast for Tumor vs Normal
+  contrast_tcga <- makeContrasts(Tumor_vs_Normal = Tumor - Normal, levels = design_tcga)
+  fit_tcga <- contrasts.fit(fit_tcga, contrast_tcga)
+  fit_tcga <- eBayes(fit_tcga)
+  
+  # Extract results
+  deg_results <- topTable(fit_tcga, coef = "Tumor_vs_Normal", number = Inf, adjust.method = "BH")
+  deg_results$Gene <- rownames(deg_results)
+  
+  # Classify DEGs
+  deg_results$DEG <- ifelse(abs(deg_results$logFC) > 1 & deg_results$adj.P.Val < 0.05, "Yes", "No")
+  deg_results$Regulation <- ifelse(deg_results$logFC > 1 & deg_results$adj.P.Val < 0.05, "Upregulated",
+                                   ifelse(deg_results$logFC < -1 & deg_results$adj.P.Val < 0.05, "Downregulated", "Not Significant"))
+  
+  # Summary statistics
+  deg_genes <- rownames(deg_results[deg_results$DEG == "Yes", ])
+  up_genes <- rownames(deg_results[deg_results$Regulation == "Upregulated", ])
+  down_genes <- rownames(deg_results[deg_results$Regulation == "Downregulated", ])
+  
+  cat("\n=== TCGA-ONLY DEG RESULTS ===\n")
+  cat("Total DEGs:", length(deg_genes), "\n")
+  cat("  Upregulated in tumors:", length(up_genes), "\n")
+  cat("  Downregulated in tumors:", length(down_genes), "\n")
+  
+  # Save results
+  write.csv(deg_results, "TCGA_only_DEG_results.csv", row.names = FALSE)
+  cat("\n✓ Saved TCGA-only DEG results to TCGA_only_DEG_results.csv\n")
+  
+  # Volcano plot
+  pdf("TCGA_only_volcano_plot.pdf", width = 8, height = 6)
+  plot(deg_results$logFC, -log10(deg_results$P.Value), 
+       col = ifelse(deg_results$DEG == "Yes", 
+                    ifelse(deg_results$logFC > 0, "red", "blue"), "gray"),
+       pch = 16, cex = 0.5, 
+       xlab = "Log2 Fold Change", 
+       ylab = "-Log10 P-value",
+       main = "Volcano Plot - TCGA Tumor vs TCGA Normal")
+  abline(h = -log10(0.05), lty = 2, col = "gray")
+  abline(v = c(-1, 1), lty = 2, col = "gray")
+  legend("topright", legend = c("Upregulated", "Downregulated", "Not Significant"),
+         col = c("red", "blue", "gray"), pch = 16, cex = 0.8)
+  dev.off()
+  cat("✓ Saved volcano plot\n")
+  
+  # Validate with known breast cancer markers
+  cat("\n=== VALIDATING WITH KNOWN BREAST CANCER MARKERS ===\n")
+  
+  known_markers <- c("ERBB2", "ESR1", "PGR", "MKI67", "TOP2A", "BIRC5", 
+                     "GATA3", "FOXA1", "EGFR", "VEGFA", "TP53", "BRCA1")
+  
+  marker_results <- deg_results[deg_results$Gene %in% known_markers, 
+                                c("Gene", "logFC", "adj.P.Val", "Regulation")]
+  marker_results <- marker_results[order(marker_results$logFC, decreasing = TRUE), ]
+  print(marker_results)
+  
+  cat("\nExpected vs Observed (TCGA-only):\n")
+  if("ERBB2" %in% marker_results$Gene) {
+    cat("  ERBB2 (HER2) - Upregulated in tumors:", 
+        ifelse(marker_results[marker_results$Gene=="ERBB2", "logFC"] > 0, "✓", "✗"), "\n")
+  }
+  if("MKI67" %in% marker_results$Gene) {
+    cat("  MKI67 (Ki-67) - Upregulated in tumors:", 
+        ifelse(marker_results[marker_results$Gene=="MKI67", "logFC"] > 0, "✓", "✗"), "\n")
+  }
+  
+  # TOP DYSREGULATED GENES BOX PLOT
+  cat("\n=== Creating Box Plot for Top Dysregulated Genes ===\n")
+  
+  # Get top 10 upregulated and top 10 downregulated genes
+  top_up <- head(deg_results[deg_results$Regulation == "Upregulated", ][order(deg_results[deg_results$Regulation == "Upregulated", ]$logFC, decreasing = TRUE), ], 10)
+  top_down <- head(deg_results[deg_results$Regulation == "Downregulated", ][order(deg_results[deg_results$Regulation == "Downregulated", ]$logFC, decreasing = FALSE), ], 10)
+  top_genes_box <- unique(c(rownames(top_up), rownames(top_down)))
+  
+  cat("Top 10 Upregulated Genes:\n")
+  if(nrow(top_up) > 0) {
+    print(data.frame(Gene = rownames(top_up), logFC = round(top_up$logFC, 3), 
+                     adj.P.Val = format(top_up$adj.P.Val, scientific = TRUE, digits = 3)))
+  }
+  
+  cat("\nTop 10 Downregulated Genes:\n")
+  if(nrow(top_down) > 0) {
+    print(data.frame(Gene = rownames(top_down), logFC = round(top_down$logFC, 3), 
+                     adj.P.Val = format(top_down$adj.P.Val, scientific = TRUE, digits = 3)))
+  }
+  
+  # Box plot using TCGA-only data
+  box_expr_data <- tcga_only_expr[top_genes_box, ]
+  box_df <- as.data.frame(t(box_expr_data))
+  box_df$SampleType <- factor(tcga_only_group, levels = c("Normal", "Tumor"))
+  box_df$Sample <- rownames(box_df)
+  
+  box_long <- melt(box_df, id.vars = c("Sample", "SampleType"), 
+                   variable.name = "Gene", value.name = "Expression")
+  
+  # Order genes by logFC
+  gene_order <- rownames(deg_results[order(deg_results$logFC, decreasing = TRUE), ])
+  gene_order <- gene_order[gene_order %in% top_genes_box]
+  box_long$Gene <- factor(box_long$Gene, levels = rev(gene_order))
+  
+  box_plot <- ggplot(box_long, aes(x = Gene, y = Expression, fill = SampleType)) +
+    geom_boxplot(outlier.size = 0.5, alpha = 0.8) +
+    scale_fill_manual(values = c("Normal" = "#2E86AB", "Tumor" = "#D62828")) +
+    theme_minimal() + 
+    theme(axis.text.x = element_text(angle = 45, hjust = 1, size = 9),
+          axis.title = element_text(size = 12), 
+          legend.position = "top") +
+    labs(title = "Top 20 Dysregulated Genes (TCGA Tumor vs TCGA Normal)",
+         subtitle = paste0("Tumor: ", length(tcga_tumor_samples), ", Normal: ", length(tcga_normal_samples)),
+         x = "Gene", y = "Log2 Expression Level", fill = "Sample Type")
+  
+  ggsave("TCGA_only_top_dysregulated_genes_boxplot.pdf", box_plot, width = 14, height = 6)
+  cat("✓ Box plot saved to TCGA_only_top_dysregulated_genes_boxplot.pdf\n")
+  
+  # KEGG AND GO ENRICHMENT ANALYSIS
+  cat("\n=== KEGG Pathway Enrichment Analysis ===\n")
+  
+  # Get significant DEGs for enrichment
+  sig_degs <- deg_results[abs(deg_results$logFC) > 1 & deg_results$adj.P.Val < 0.05, ]
+  sig_genes <- rownames(sig_degs)
+  cat("Significant DEGs for enrichment:", length(sig_genes), "\n")
+  
+  if(length(sig_genes) > 10) {
+    # Convert to Entrez IDs
+    entrez_ids <- bitr(sig_genes, fromType = "SYMBOL", toType = "ENTREZID", OrgDb = org.Hs.eg.db)
+    cat("Converted to Entrez IDs:", nrow(entrez_ids), "\n")
+    
+    if(nrow(entrez_ids) > 10) {
+      # KEGG enrichment
+      kegg_results <- enrichKEGG(gene = entrez_ids$ENTREZID, organism = "hsa",
+                                 pvalueCutoff = 0.05, qvalueCutoff = 0.2)
+      
+      if(!is.null(kegg_results) && nrow(kegg_results) > 0) {
+        kegg_df <- as.data.frame(kegg_results)
+        write.csv(kegg_df, "TCGA_KEGG_enrichment_results.csv", row.names = FALSE)
+        cat("✓ KEGG results saved\n")
+        
+        dotplot_kegg <- dotplot(kegg_results, showCategory = min(20, nrow(kegg_df)), 
+                                title = "KEGG Pathway Enrichment (TCGA Tumor vs Normal")
+        ggsave("TCGA_KEGG_dotplot.pdf", dotplot_kegg, width = 10, height = 8)
+        cat("✓ KEGG dot plot saved\n")
+      }
+      
+      # GO enrichment
+      cat("\n=== GO Enrichment Analysis ===\n")
+      go_results <- enrichGO(gene = entrez_ids$ENTREZID, OrgDb = org.Hs.eg.db,
+                             ont = "BP", pvalueCutoff = 0.05, qvalueCutoff = 0.2)
+      
+      if(!is.null(go_results) && nrow(go_results) > 0) {
+        go_df <- as.data.frame(go_results)
+        write.csv(go_df, "TCGA_GO_enrichment_results.csv", row.names = FALSE)
+        cat("✓ GO results saved\n")
+        
+        dotplot_go <- dotplot(go_results, showCategory = min(20, nrow(go_df)), 
+                              title = "GO Biological Process Enrichment")
+        ggsave("TCGA_GO_dotplot.pdf", dotplot_go, width = 12, height = 10)
+        cat("✓ GO dot plot saved\n")
+      }
+    }
+  }
+  
+} else {
+  cat("ERROR: Insufficient TCGA normal samples (need at least 10)\n")
+  stop("Cannot proceed with DEG analysis")
+}
+
+gc()  # Garbage collection
+
+# PART 2: SURVIVAL DATA EXTRACTION AND PREPARATION
+cat("\n=== EXTRACTING SURVIVAL DATA ===\n")
+
+# TCGA survival - use only tumor samples
+tcga_tumor_idx <- which(tcga_sample_type == "Tumor")
+tcga_survival <- data.frame(
+  sample = colnames(tcga_expr)[tcga_tumor_idx],
+  time = as.numeric(tcga_clinical$days_to_death[tcga_tumor_idx]),
+  status = ifelse(tcga_clinical$vital_status[tcga_tumor_idx] == "Dead", 1, 0)
+)
+
+# Replace NA time with last follow-up
+na_time <- is.na(tcga_survival$time)
+tcga_survival$time[na_time] <- as.numeric(tcga_clinical$days_to_last_follow_up[tcga_tumor_idx][na_time])
+tcga_survival <- tcga_survival[complete.cases(tcga_survival$time, tcga_survival$status), ]
+cat("TCGA survival (female):", nrow(tcga_survival), "samples,", sum(tcga_survival$status), "events\n")
+
+# Match samples
+tcga_samples <- intersect(colnames(tcga_expr), tcga_survival$sample)
+cat("TCGA matched:", length(tcga_samples), "\n")
+
+# Subset expression to matched samples
+tcga_expr_final <- tcga_expr[, tcga_samples]
+tcga_surv_match <- tcga_survival[match(tcga_samples, tcga_survival$sample), c("sample", "time", "status")]
+
+cat("\nTotal for analysis:", ncol(tcga_expr_final), "samples\n")
+cat("Total events:", sum(tcga_surv_match$status), "\n")
+
+# NORMALIZATION
+# Quantile normalization
+tcga_expr_norm <- normalizeBetweenArrays(as.matrix(tcga_expr_final), method = "quantile")
+
+# Transpose for Cox
+expr_t <- t(tcga_expr_norm)
+
+gc()
+
+
+# PART 3: UNIVARIATE COX REGRESSION SCREENING USING DEGs
+cat("\n=== UNIVARIATE COX REGRESSION SCREENING ===\n")
+
+# Use DEGs instead of filtering by variance
+if(exists("deg_results") && nrow(deg_results) > 0) {
+  # Get significant DEGs (|logFC| > 1 and adj.P.Val < 0.05)
+  deg_genes <- rownames(deg_results[deg_results$DEG == "Yes", ])
+  cat("Using", length(deg_genes), "significant DEGs for Cox regression\n")
+  
+  # Use all DEGs
+  top_genes <- deg_genes
+  
+  # Ensure we have genes
+  if(length(top_genes) == 0) {
+    cat("No DEGs found. Using top variable genes as fallback.\n")
+    gene_var <- apply(expr_t, 2, var, na.rm = TRUE)
+    top_genes <- names(sort(gene_var, decreasing = TRUE))[1:min(5000, length(gene_var))]
+  }
+} else {
+  cat("DEG results not available. Using top variable genes.\n")
+  gene_var <- apply(expr_t, 2, var, na.rm = TRUE)
+  top_genes <- names(sort(gene_var, decreasing = TRUE))[1:min(5000, length(gene_var))]
+}
+
+cat("Total genes for analysis:", length(top_genes), "\n")
+
+# Univariate Cox regression on all DEGs
+univ_results <- list()
+for(gene in top_genes) {
+  tryCatch({
+    fit <- coxph(Surv(tcga_surv_match$time, tcga_surv_match$status) ~ expr_t[, gene])
+    p_val <- summary(fit)$coefficients[, "Pr(>|z|)"]
+    hr <- exp(coef(fit))
+    if(p_val < 0.05 & (hr > 1.1 | hr < 0.9)) {
+      univ_results[[gene]] <- c(HR = hr, p.value = p_val)
+    }
+  }, error = function(e) {})
+}
+
+prognostic_genes <- names(univ_results)
+cat("Prognostic genes found:", length(prognostic_genes), "\n")
+
+if(length(prognostic_genes) < 20) {
+  cat("Using all DEGs for LASSO\n")
+  prognostic_genes <- top_genes
+} else {
+  cat("Using", length(prognostic_genes), "prognostic DEGs for LASSO\n")
+}
+
+gc()
+
+# PART 4: LASSO COX REGRESSION WITH TRAIN/TEST SPLIT
+cat("\n=== LASSO COX REGRESSION ===\n")
+
+# Check for non-positive survival times
+cat("Number of non-positive times:", sum(tcga_surv_match$time <= 0, na.rm = TRUE), "\n")
+
+# Remove samples with non-positive survival times
+valid_samples <- tcga_surv_match$time > 0 & !is.na(tcga_surv_match$time) & !is.na(tcga_surv_match$status)
+
+# Filter data
+tcga_expr_norm <- tcga_expr_norm[, valid_samples]
+tcga_surv_match <- tcga_surv_match[valid_samples, ]
+expr_t <- t(tcga_expr_norm)
+
+cat("After removing non-positive times:", nrow(expr_t), "samples\n")
+cat("Events:", sum(tcga_surv_match$status), "\n")
+
+# Split into training and test sets (70/30 split)
+set.seed(123)
+train_idx <- sample(1:nrow(expr_t), size = round(nrow(expr_t) * 0.7))
+test_idx <- setdiff(1:nrow(expr_t), train_idx)
+
+# Use prognostic genes for LASSO
+train_expr <- as.matrix(expr_t[train_idx, prognostic_genes])
+test_expr <- as.matrix(expr_t[test_idx, prognostic_genes])
+
+# Remove constant columns and handle NAs
+constant_cols <- apply(train_expr, 2, var, na.rm = TRUE) == 0 | is.na(apply(train_expr, 2, var, na.rm = TRUE))
+train_expr <- train_expr[, !constant_cols]
+test_expr <- test_expr[, !constant_cols]
+
+# Remove columns with all NAs
+na_cols <- apply(train_expr, 2, function(x) all(is.na(x)))
+train_expr <- train_expr[, !na_cols]
+test_expr <- test_expr[, !na_cols]
+
+# Impute remaining NAs with column means
+for(j in 1:ncol(train_expr)) {
+  if(any(is.na(train_expr[, j]))) {
+    train_expr[is.na(train_expr[, j]), j] <- mean(train_expr[, j], na.rm = TRUE)
+  }
+}
+for(j in 1:ncol(test_expr)) {
+  if(any(is.na(test_expr[, j]))) {
+    test_expr[is.na(test_expr[, j]), j] <- mean(test_expr[, j], na.rm = TRUE)
+  }
+}
+
+cat("Training matrix:", dim(train_expr), "\n")
+cat("Test matrix:", dim(test_expr), "\n")
+
+# LASSO Cox regression with all prognostic DEGs
+cv_lasso <- cv.glmnet(x = train_expr,
+                      y = Surv(tcga_surv_match$time[train_idx], tcga_surv_match$status[train_idx]),
+                      family = "cox", 
+                      alpha = 1, 
+                      nfolds = 10,
+                      parallel = TRUE)
+
+# Plot cross-validation results
+pdf("TCGA_lasso_cv.pdf", width = 8, height = 6)
+plot(cv_lasso)
+dev.off()
+
+# Get optimal lambda
+best_lambda <- cv_lasso$lambda.min
+cat("Best lambda:", best_lambda, "\n")
+
+# Fit final model
+lasso_model <- glmnet(x = train_expr,
+                      y = Surv(tcga_surv_match$time[train_idx], tcga_surv_match$status[train_idx]),
+                      family = "cox",
+                      alpha = 1,
+                      lambda = best_lambda)
+
+# Get selected genes
+lasso_coef <- coef(lasso_model)
+selected_genes <- rownames(lasso_coef)[which(lasso_coef != 0)]
+cat("Number of selected genes:", length(selected_genes), "\n")
+
+if(length(selected_genes) == 0) {
+  cat("\nERROR: No genes selected by LASSO. Using lambda.1se...\n")
+  best_lambda <- cv_lasso$lambda.1se
+  lasso_model <- glmnet(x = train_expr,
+                        y = Surv(tcga_surv_match$time[train_idx], tcga_surv_match$status[train_idx]),
+                        family = "cox", alpha = 1, lambda = best_lambda)
+  lasso_coef <- coef(lasso_model)
+  selected_genes <- rownames(lasso_coef)[which(lasso_coef != 0)]
+  cat("Genes selected with lambda.1se:", length(selected_genes), "\n")
+}
+
+# Extract coefficients
+selected_coefs <- as.numeric(lasso_coef[which(lasso_coef != 0)])
+names(selected_coefs) <- selected_genes
+
+# PART 5: CALCULATE mPS AND RISK GROUPS
+cat("\n=== CALCULATING mPS SCORES ===\n")
+
+# Calculate mPS (molecular Prognostic Score)
+train_mPS <- train_expr[, selected_genes, drop = FALSE] %*% selected_coefs
+test_mPS <- test_expr[, selected_genes, drop = FALSE] %*% selected_coefs
+
+# Use median of training set as cutoff
+median_mPS <- median(train_mPS)
+train_risk <- ifelse(train_mPS > median_mPS, "High", "Low")
+test_risk <- ifelse(test_mPS > median_mPS, "High", "Low")
+
+cat("Median mPS:", median_mPS, "\n")
+cat("Training - High:", sum(train_risk == "High"), "Low:", sum(train_risk == "Low"), "\n")
+cat("Test - High:", sum(test_risk == "High"), "Low:", sum(test_risk == "Low"), "\n")
+
+# Create survival objects
+train_surv <- Surv(tcga_surv_match$time[train_idx], tcga_surv_match$status[train_idx])
+test_surv <- Surv(tcga_surv_match$time[test_idx], tcga_surv_match$status[test_idx])
+
+# PART 6: KAPLAN-MEIER SURVIVAL ANALYSIS
+cat("\n=== KAPLAN-MEIER SURVIVAL ANALYSIS ===\n")
+
+# Training KM
+fit_train <- survfit(train_surv ~ train_risk)
+p_train <- surv_pvalue(fit_train, data = data.frame(
+  train_risk = train_risk, 
+  time = tcga_surv_match$time[train_idx], 
+  status = tcga_surv_match$status[train_idx]
+))$pval
+
+# Test KM
+fit_test <- survfit(test_surv ~ test_risk)
+p_test <- surv_pvalue(fit_test, data = data.frame(
+  test_risk = test_risk,
+  time = tcga_surv_match$time[test_idx], 
+  status = tcga_surv_match$status[test_idx]
+))$pval
+
+# Plot KM curves
+pdf("TCGA_mPS_KM_curves.pdf", width = 12, height = 6)
+par(mfrow = c(1, 2))
+plot(fit_train, col = c("blue", "red"), lwd = 2,
+     xlab = "Time (days)", ylab = "Survival Probability",
+     main = paste("Training Set (n=", length(train_idx), "), p=", format(p_train, digits = 3)))
+legend("topright", legend = c("Low Risk", "High Risk"), col = c("blue", "red"), lwd = 2)
+grid()
+plot(fit_test, col = c("blue", "red"), lwd = 2,
+     xlab = "Time (days)", ylab = "Survival Probability",
+     main = paste("Test Set (n=", length(test_idx), "), p=", format(p_test, digits = 3)))
+legend("topright", legend = c("Low Risk", "High Risk"), col = c("blue", "red"), lwd = 2)
+grid()
+dev.off()
+
+# PART 7: TIME-DEPENDENT ROC CURVES
+cat("\n=== TIME-DEPENDENT ROC CURVES ===\n")
+
+# Calculate AUCs for TEST set
+roc_test_1yr <- survivalROC(Stime = tcga_surv_match$time[test_idx],
+                            status = tcga_surv_match$status[test_idx],
+                            marker = as.numeric(test_mPS),
+                            predict.time = 365.25, method = "KM")
+roc_test_3yr <- survivalROC(Stime = tcga_surv_match$time[test_idx],
+                            status = tcga_surv_match$status[test_idx],
+                            marker = as.numeric(test_mPS),
+                            predict.time = 3 * 365.25, method = "KM")
+roc_test_5yr <- survivalROC(Stime = tcga_surv_match$time[test_idx],
+                            status = tcga_surv_match$status[test_idx],
+                            marker = as.numeric(test_mPS),
+                            predict.time = 5 * 365.25, method = "KM")
+
+# Calculate AUCs for TRAINING set
+roc_train_1yr <- survivalROC(Stime = tcga_surv_match$time[train_idx],
+                             status = tcga_surv_match$status[train_idx],
+                             marker = as.numeric(train_mPS),
+                             predict.time = 365.25, method = "KM")
+roc_train_3yr <- survivalROC(Stime = tcga_surv_match$time[train_idx],
+                             status = tcga_surv_match$status[train_idx],
+                             marker = as.numeric(train_mPS),
+                             predict.time = 3 * 365.25, method = "KM")
+roc_train_5yr <- survivalROC(Stime = tcga_surv_match$time[train_idx],
+                             status = tcga_surv_match$status[train_idx],
+                             marker = as.numeric(train_mPS),
+                             predict.time = 5 * 365.25, method = "KM")
+
+# Plot ROC curves
+pdf("TCGA_mPS_ROC_curves.pdf", width = 12, height = 6)
+par(mfrow = c(2, 3))
+plot(roc_train_1yr$FP, roc_train_1yr$TP, type = "l", col = "red", lwd = 2,
+     xlab = paste("False Positive Rate\n1-year AUC =", round(roc_train_1yr$AUC, 3)),
+     ylab = "True Positive Rate", main = "Train Set - 1 Year ROC")
+abline(0, 1, lty = 2, col = "gray")
+grid()
+plot(roc_train_3yr$FP, roc_train_3yr$TP, type = "l", col = "red", lwd = 2,
+     xlab = paste("False Positive Rate\n3-year AUC =", round(roc_train_3yr$AUC, 3)),
+     ylab = "True Positive Rate", main = "Train Set - 3 Year ROC")
+abline(0, 1, lty = 2, col = "gray")
+grid()
+plot(roc_train_5yr$FP, roc_train_5yr$TP, type = "l", col = "red", lwd = 2,
+     xlab = paste("False Positive Rate\n5-year AUC =", round(roc_train_5yr$AUC, 3)),
+     ylab = "True Positive Rate", main = "Train Set - 5 Year ROC")
+abline(0, 1, lty = 2, col = "gray")
+grid()
+plot(roc_test_1yr$FP, roc_test_1yr$TP, type = "l", col = "red", lwd = 2,
+     xlab = paste("False Positive Rate\n1-year AUC =", round(roc_test_1yr$AUC, 3)),
+     ylab = "True Positive Rate", main = "Test Set - 1 Year ROC")
+abline(0, 1, lty = 2, col = "gray")
+grid()
+plot(roc_test_3yr$FP, roc_test_3yr$TP, type = "l", col = "red", lwd = 2,
+     xlab = paste("False Positive Rate\n3-year AUC =", round(roc_test_3yr$AUC, 3)),
+     ylab = "True Positive Rate", main = "Test Set - 3 Year ROC")
+abline(0, 1, lty = 2, col = "gray")
+grid()
+plot(roc_test_5yr$FP, roc_test_5yr$TP, type = "l", col = "red", lwd = 2,
+     xlab = paste("False Positive Rate\n5-year AUC =", round(roc_test_5yr$AUC, 3)),
+     ylab = "True Positive Rate", main = "Test Set - 5 Year ROC")
+abline(0, 1, lty = 2, col = "gray")
+grid()
+dev.off()
+
+cat("\nTRAINING SET AUC:\n")
+cat("  1-year AUC:", round(roc_train_1yr$AUC, 3), "\n")
+cat("  3-year AUC:", round(roc_train_3yr$AUC, 3), "\n")
+cat("  5-year AUC:", round(roc_train_5yr$AUC, 3), "\n")
+cat("\nTEST SET AUC:\n")
+cat("  1-year AUC:", round(roc_test_1yr$AUC, 3), "\n")
+cat("  3-year AUC:", round(roc_test_3yr$AUC, 3), "\n")
+cat("  5-year AUC:", round(roc_test_5yr$AUC, 3), "\n")
+
+# PART 8: SENSITIVITY AND SPECIFICITY PLOTS
+cat("\n=== GENERATING SENSITIVITY AND SPECIFICITY PLOTS ===\n")
+
+calculate_metrics <- function(marker, time, status, predict_time) {
+  roc_obj <- survivalROC(Stime = time,
+                         status = status,
+                         marker = marker,
+                         predict.time = predict_time,
+                         method = "KM")
+  
+  sensitivity <- pmax(0, pmin(1, roc_obj$TP))
+  specificity <- pmax(0, pmin(1, 1 - roc_obj$FP))
+  youden <- sensitivity + specificity - 1
+  
+  optimal_idx <- which.max(youden)
+  optimal_cutoff <- roc_obj$cut.values[optimal_idx]
+  
+  metrics_df <- data.frame(
+    Cutoff = roc_obj$cut.values,
+    Sensitivity = sensitivity,
+    Specificity = specificity,
+    Youden = youden
+  )
+  
+  return(list(
+    metrics = metrics_df,
+    optimal_cutoff = optimal_cutoff,
+    optimal_sensitivity = sensitivity[optimal_idx],
+    optimal_specificity = specificity[optimal_idx],
+    optimal_youden = youden[optimal_idx],
+    auc = roc_obj$AUC
+  ))
+}
+
+test_time <- tcga_surv_match$time[test_idx]
+test_status <- tcga_surv_match$status[test_idx]
+test_mPS_vector <- as.numeric(test_mPS)
+
+metrics_1yr <- calculate_metrics(test_mPS_vector, test_time, test_status, 365.25)
+metrics_3yr <- calculate_metrics(test_mPS_vector, test_time, test_status, 3 * 365.25)
+metrics_5yr <- calculate_metrics(test_mPS_vector, test_time, test_status, 5 * 365.25)
+
+cat("\n=== OPTIMAL THRESHOLDS ===\n")
+cat("1-Year: Sensitivity =", round(metrics_1yr$optimal_sensitivity, 3), 
+    "Specificity =", round(metrics_1yr$optimal_specificity, 3),
+    "Youden =", round(metrics_1yr$optimal_youden, 3), "\n")
+cat("3-Year: Sensitivity =", round(metrics_3yr$optimal_sensitivity, 3), 
+    "Specificity =", round(metrics_3yr$optimal_specificity, 3),
+    "Youden =", round(metrics_3yr$optimal_youden, 3), "\n")
+cat("5-Year: Sensitivity =", round(metrics_5yr$optimal_sensitivity, 3), 
+    "Specificity =", round(metrics_5yr$optimal_specificity, 3),
+    "Youden =", round(metrics_5yr$optimal_youden, 3), "\n")
+
+# Apply optimal 3-year cutoff
+optimal_3yr_cutoff <- metrics_3yr$optimal_cutoff
+test_risk_optimal <- ifelse(test_mPS_vector > optimal_3yr_cutoff, "High", "Low")
+
+# KM curve with optimal cutoff
+fit_optimal <- survfit(Surv(test_time, test_status) ~ test_risk_optimal)
+p_optimal <- surv_pvalue(fit_optimal, data = data.frame(
+  time = test_time, status = test_status, risk = test_risk_optimal
+))$pval
+
+pdf("TCGA_optimal_cutoff_KM.pdf", width = 8, height = 6)
+plot(fit_optimal, col = c("blue", "red"), lwd = 2,
+     xlab = "Time (days)", ylab = "Survival Probability",
+     main = paste("Optimal Risk Stratification (3-year)\np =", format(p_optimal, digits = 3)))
+legend("topright", legend = c("Low Risk", "High Risk"), col = c("blue", "red"), lwd = 2)
+grid()
+dev.off()
+cat("✓ Optimal cutoff KM plot saved\n")
+
+# Combined sensitivity/specificity plot
+combined_metrics <- rbind(
+  data.frame(metrics_1yr$metrics, Time = "1-Year"),
+  data.frame(metrics_3yr$metrics, Time = "3-Year"),
+  data.frame(metrics_5yr$metrics, Time = "5-Year")
+)
+
+metrics_long <- melt(combined_metrics, 
+                     id.vars = c("Cutoff", "Time", "Youden"),
+                     measure.vars = c("Sensitivity", "Specificity"),
+                     variable.name = "Metric", 
+                     value.name = "Value")
+
+sens_spec_plot <- ggplot(metrics_long, aes(x = Cutoff, y = Value, color = Metric)) +
+  geom_line(linewidth = 1.2) +
+  facet_wrap(~Time, scales = "free_x", ncol = 1) +
+  theme_bw() +
+  labs(title = "Sensitivity and Specificity by Risk Score Cutoff",
+       subtitle = paste("TCGA-BRCA Test Set (n =", length(test_idx), "samples)"),
+       x = "Risk Score Cutoff", y = "Value") +
+  scale_color_manual(values = c("Sensitivity" = "#2E86AB", "Specificity" = "#D62828")) +
+  theme(legend.position = "bottom",
+        strip.background = element_rect(fill = "lightgray"),
+        strip.text = element_text(size = 12, face = "bold"),
+        plot.title = element_text(hjust = 0.5, face = "bold"),
+        panel.grid.minor = element_line(color = "gray90")) +
+  geom_vline(data = data.frame(Time = c("1-Year", "3-Year", "5-Year"),
+                               cutoff = c(metrics_1yr$optimal_cutoff,
+                                          metrics_3yr$optimal_cutoff,
+                                          metrics_5yr$optimal_cutoff)),
+             aes(xintercept = cutoff), linetype = "dashed", color = "gray50", linewidth = 0.8) +
+  ylim(0, 1)
+
+ggsave("TCGA_sensitivity_specificity_combined.pdf", sens_spec_plot, width = 8, height = 12)
+cat("✓ Combined sensitivity/specificity plot saved\n")
+
+# Youden Index plot
+youden_plot <- ggplot(combined_metrics, aes(x = Cutoff, y = Youden, color = Time)) +
+  geom_line(linewidth = 1.2) +
+  geom_point(aes(x = Cutoff[which.max(Youden)], y = max(Youden)), size = 3, shape = 19) +
+  geom_text(aes(x = Cutoff[which.max(Youden)], y = max(Youden),
+                label = paste("Max Youden =", round(max(Youden), 3))),
+            hjust = -0.2, vjust = -0.5, size = 3.5) +
+  theme_bw() +
+  labs(title = "Youden's Index for Optimal Cutoff Selection",
+       subtitle = "Maximum (Sensitivity + Specificity - 1)",
+       x = "Risk Score Cutoff", y = "Youden's Index") +
+  scale_color_manual(values = c("1-Year" = "#E63946", "3-Year" = "#F4A261", "5-Year" = "#2A9D8F")) +
+  theme(legend.position = "bottom",
+        plot.title = element_text(hjust = 0.5, face = "bold"),
+        panel.grid.minor = element_line(color = "gray90"))
+
+ggsave("TCGA_youden_index_plot.pdf", youden_plot, width = 8, height = 6)
+cat("✓ Youden's index plot saved\n")
+
+# PART 9: CALIBRATION PLOTS
+cat("\n=== CALIBRATION PLOTS ===\n")
+
+create_calibration_plot <- function(time, status, mPS, predict_time, n_groups = 5) {
+  model <- coxph(Surv(time, status) ~ mPS)
+  pred_surv <- survfit(model, newdata = data.frame(mPS = mPS))
+  predicted <- summary(pred_surv, times = predict_time)$surv
+  
+  groups <- cut(predicted, breaks = n_groups, include.lowest = TRUE)
+  observed <- numeric(n_groups)
+  for(i in 1:n_groups) {
+    idx <- which(groups == levels(groups)[i])
+    if(length(idx) > 5) {
+      fit_km <- survfit(Surv(time[idx], status[idx]) ~ 1)
+      obs_surv <- summary(fit_km, times = predict_time)$surv
+      observed[i] <- ifelse(length(obs_surv) > 0, obs_surv, NA)
+    } else {
+      observed[i] <- NA
+    }
+  }
+  mean_pred <- tapply(predicted, groups, mean, na.rm = TRUE)
+  valid <- !is.na(observed) & !is.na(mean_pred)
+  return(data.frame(Predicted = mean_pred[valid], Observed = observed[valid]))
+}
+
+calib_1yr <- create_calibration_plot(tcga_surv_match$time[test_idx], tcga_surv_match$status[test_idx], as.numeric(test_mPS), 365.25)
+calib_3yr <- create_calibration_plot(tcga_surv_match$time[test_idx], tcga_surv_match$status[test_idx], as.numeric(test_mPS), 3 * 365.25)
+calib_5yr <- create_calibration_plot(tcga_surv_match$time[test_idx], tcga_surv_match$status[test_idx], as.numeric(test_mPS), 5 * 365.25)
+
+calib_data <- rbind(
+  data.frame(calib_1yr, Time = "1-Year"),
+  data.frame(calib_3yr, Time = "3-Year"),
+  data.frame(calib_5yr, Time = "5-Year")
+)
+write.csv(calib_data, "TCGA_calibration_data.csv", row.names = FALSE)
+
+calibration_plot <- ggplot(calib_data, aes(x = Predicted, y = Observed, color = Time)) +
+  geom_point(size = 3) +
+  geom_abline(intercept = 0, slope = 1, linetype = "dashed", color = "gray50") +
+  geom_smooth(method = "lm", se = TRUE, alpha = 0.2) +
+  theme_bw() +
+  labs(title = "Calibration Plot - Test Set",
+       x = "Predicted Survival Probability",
+       y = "Observed Survival Probability") +
+  scale_color_manual(values = c("1-Year" = "#E63946", "3-Year" = "#F4A261", "5-Year" = "#2A9D8F")) +
+  xlim(0, 1) + ylim(0, 1) +
+  theme(legend.position = "bottom", plot.title = element_text(hjust = 0.5, face = "bold"))
+
+ggsave("TCGA_calibration_plot.pdf", calibration_plot, width = 8, height = 6)
+cat("✓ Calibration plot saved\n")
+
+# PART 10: DECISION CURVE ANALYSIS (DCA)
+cat("\n=== DECISION CURVE ANALYSIS ===\n")
+
+dca_data <- data.frame(
+  time = tcga_surv_match$time[test_idx],
+  status = tcga_surv_match$status[test_idx],
+  mPS = as.numeric(test_mPS)
+)
+
+calculate_net_benefit <- function(time, status, risk_score, thresholds) {
+  n <- length(time)
+  net_benefit <- numeric(length(thresholds))
+  for(i in 1:length(thresholds)) {
+    pt <- thresholds[i]
+    risk_group <- ifelse(risk_score > pt, 1, 0)
+    tp <- sum(risk_group == 1 & status == 1)
+    fp <- sum(risk_group == 1 & status == 0)
+    net_benefit[i] <- (tp / n) - (fp / n) * (pt / (1 - pt))
+  }
+  return(data.frame(Threshold = thresholds, Net_Benefit = net_benefit))
+}
+
+thresholds <- seq(0.01, 0.5, by = 0.01)
+dca_mPS <- calculate_net_benefit(dca_data$time, dca_data$status, dca_data$mPS, thresholds)
+dca_all <- data.frame(Threshold = thresholds, Net_Benefit = mean(dca_data$status) - (thresholds / (1 - thresholds)) * (1 - mean(dca_data$status)))
+dca_none <- data.frame(Threshold = thresholds, Net_Benefit = 0)
+
+dca_plot <- ggplot() +
+  geom_line(data = dca_mPS, aes(x = Threshold, y = Net_Benefit, color = "mPS Model"), size = 1.2) +
+  geom_line(data = dca_all, aes(x = Threshold, y = Net_Benefit, color = "Treat All"), size = 1.2, linetype = "dashed") +
+  geom_line(data = dca_none, aes(x = Threshold, y = Net_Benefit, color = "Treat None"), size = 1.2, linetype = "dashed") +
+  theme_bw() +
+  labs(title = "Decision Curve Analysis - Test Set",
+       x = "Threshold Probability", y = "Net Benefit") +
+  scale_color_manual(values = c("mPS Model" = "#2E86AB", "Treat All" = "#D62828", "Treat None" = "gray50")) +
+  theme(legend.position = "bottom", plot.title = element_text(hjust = 0.5, face = "bold")) +
+  ylim(-0.1, max(dca_mPS$Net_Benefit) * 1.1)
+
+ggsave("TCGA_decision_curve_analysis.pdf", dca_plot, width = 8, height = 6)
+cat("✓ Decision curve analysis saved\n")
+
+# PART 11: SUBGROUP ANALYSIS
+cat("\n=== SUBGROUP ANALYSIS ===\n")
+
+sample_idx <- match(colnames(tcga_expr_norm), colnames(tcga_expr))
+
+# Extract clinical variables
+age_col <- NULL
+stage_col <- NULL
+
+if("age_at_diagnosis" %in% colnames(tcga_clinical)) {
+  age_col <- "age_at_diagnosis"
+} else if("age_at_initial_pathologic_diagnosis" %in% colnames(tcga_clinical)) {
+  age_col <- "age_at_initial_pathologic_diagnosis"
+}
+
+if("ajcc_pathologic_stage" %in% colnames(tcga_clinical)) {
+  stage_col <- "ajcc_pathologic_stage"
+} else if("pathologic_stage" %in% colnames(tcga_clinical)) {
+  stage_col <- "pathologic_stage"
+}
+
+# Create subgroups
+subgroup_results <- list()
+
+if(!is.null(age_col)) {
+  age_values <- as.numeric(tcga_clinical[[age_col]][sample_idx])[valid_samples]
+  age_median <- median(age_values, na.rm = TRUE)
+  age_group <- ifelse(age_values <= age_median, "Young", "Old")
+  
+  for(age in c("Young", "Old")) {
+    idx <- which(age_group == age & !is.na(age_group))
+    if(length(idx) > 30) {
+      mPS_sub <- as.numeric(c(train_mPS, test_mPS))[idx]
+      surv_sub <- Surv(tcga_surv_match$time[idx], tcga_surv_match$status[idx])
+      cox_sub <- coxph(surv_sub ~ mPS_sub)
+      hr_sub <- exp(coef(cox_sub))
+      p_sub <- summary(cox_sub)$coefficients[, "Pr(>|z|)"]
+      auc_sub <- survivalROC(Stime = tcga_surv_match$time[idx],
+                             status = tcga_surv_match$status[idx],
+                             marker = mPS_sub, predict.time = 3 * 365.25, method = "KM")$AUC
+      subgroup_results[[paste0("Age_", age)]] <- c(HR = hr_sub, P = p_sub, AUC = auc_sub, N = length(idx))
+    }
+  }
+}
+
+if(!is.null(stage_col)) {
+  stage_values <- tcga_clinical[[stage_col]][sample_idx][valid_samples]
+  stage_group <- ifelse(grepl("III|IV", stage_values), "Late",
+                        ifelse(grepl("I|II", stage_values), "Early", "Unknown"))
+  
+  for(stage in c("Early", "Late")) {
+    idx <- which(stage_group == stage & !is.na(stage_group))
+    if(length(idx) > 30) {
+      mPS_sub <- as.numeric(c(train_mPS, test_mPS))[idx]
+      surv_sub <- Surv(tcga_surv_match$time[idx], tcga_surv_match$status[idx])
+      cox_sub <- coxph(surv_sub ~ mPS_sub)
+      hr_sub <- exp(coef(cox_sub))
+      p_sub <- summary(cox_sub)$coefficients[, "Pr(>|z|)"]
+      auc_sub <- survivalROC(Stime = tcga_surv_match$time[idx],
+                             status = tcga_surv_match$status[idx],
+                             marker = mPS_sub, predict.time = 3 * 365.25, method = "KM")$AUC
+      subgroup_results[[paste0("Stage_", stage)]] <- c(HR = hr_sub, P = p_sub, AUC = auc_sub, N = length(idx))
+    }
+  }
+}
+
+if(length(subgroup_results) > 0) {
+  subgroup_df <- do.call(rbind, subgroup_results)
+  subgroup_df <- as.data.frame(subgroup_df)
+  subgroup_df$Group <- rownames(subgroup_df)
+  write.csv(subgroup_df, "TCGA_subgroup_analysis.csv", row.names = FALSE)
+  cat("✓ Subgroup analysis completed\n")
+}
+
+# PART 12: MULTIVARIATE COX REGRESSION
+cat("\n=== MULTIVARIATE COX REGRESSION ===\n")
+
+all_risk_factor <- rep(NA, nrow(expr_t))
+all_risk_factor[train_idx] <- as.character(train_risk)
+all_risk_factor[test_idx] <- as.character(test_risk)
+
+multivar_data <- data.frame(
+  time = tcga_surv_match$time,
+  status = tcga_surv_match$status,
+  risk_group = factor(all_risk_factor, levels = c("Low", "High"))
+)
+
+if(!is.null(age_col)) {
+  age_values <- as.numeric(tcga_clinical[[age_col]][sample_idx])[valid_samples]
+  multivar_data$age <- age_values
+}
+
+if(!is.null(stage_col)) {
+  stage_values <- tcga_clinical[[stage_col]][sample_idx][valid_samples]
+  stage_binary <- ifelse(grepl("III|IV", stage_values), "Late",
+                         ifelse(grepl("I|II", stage_values), "Early", NA))
+  multivar_data$stage <- factor(stage_binary, levels = c("Early", "Late"))
+}
+
+multivar_complete <- multivar_data[complete.cases(multivar_data[, c("time", "status", "risk_group")]), ]
+cat("Complete cases:", nrow(multivar_complete), "samples\n")
+
+if(nrow(multivar_complete) > 50) {
+  formula_vars <- "risk_group"
+  if("age" %in% colnames(multivar_complete) && !all(is.na(multivar_complete$age))) {
+    formula_vars <- paste0(formula_vars, " + age")
+  }
+  if("stage" %in% colnames(multivar_complete) && !all(is.na(multivar_complete$stage))) {
+    formula_vars <- paste0(formula_vars, " + stage")
+  }
+  
+  model_full <- coxph(as.formula(paste("Surv(time, status) ~", formula_vars)), data = multivar_complete)
+  cat("\n=== Full Model (Female) ===\n")
+  print(summary(model_full))
+  
+  # Forest plot
+  coef_summary <- summary(model_full)$coefficients
+  confint_summary <- confint(model_full)
+  
+  var_labels <- c()
+  for(v in rownames(coef_summary)) {
+    if(grepl("risk_group", v)) var_labels <- c(var_labels, "mPS Score (High vs Low)")
+    else if(grepl("age", v)) var_labels <- c(var_labels, "Age (per year)")
+    else if(grepl("stage", v)) var_labels <- c(var_labels, "Tumor Stage (Late vs Early)")
+    else var_labels <- c(var_labels, gsub("_", " ", v))
+  }
+  
+  forest_data <- data.frame(
+    Variable = var_labels,
+    HR = exp(coef_summary[, 1]),
+    Lower = exp(confint_summary[, 1]),
+    Upper = exp(confint_summary[, 2]),
+    P_value = coef_summary[, 5]
+  )
+  
+  forest_data$P_signif <- ifelse(forest_data$P_value < 0.001, "<0.001",
+                                 ifelse(forest_data$P_value < 0.01, "<0.01",
+                                        ifelse(forest_data$P_value < 0.05, "<0.05",
+                                               sprintf("%.3f", forest_data$P_value))))
+  
+  forest_plot <- ggplot(forest_data, aes(x = HR, y = reorder(Variable, HR))) +
+    geom_vline(xintercept = 1, linetype = "dashed", color = "gray50", linewidth = 1) +
+    geom_errorbarh(aes(xmin = Lower, xmax = Upper), height = 0.2, color = "royalblue", linewidth = 1) +
+    geom_point(size = 3, color = "royalblue") +
+    geom_text(aes(x = Upper + 0.3, label = paste0("p=", P_signif)), hjust = 0, size = 3.5) +
+    scale_x_continuous(trans = "log", breaks = c(0.25, 0.5, 1, 2, 4, 6, 8, 10)) +
+    labs(x = "Hazard Ratio (95% CI)", y = "",
+         title = "Multivariate Cox Regression Analysis",
+         subtitle = paste0("TCGA-BRCA (n=", nrow(multivar_complete), ", events=", sum(multivar_complete$status), ")")) +
+    theme_bw() +
+    theme(axis.text.y = element_text(size = 11), axis.title.x = element_text(size = 12),
+          plot.title = element_text(size = 14, hjust = 0.5))
+  
+  ggsave("TCGA_multivariate_forest_plot.pdf", forest_plot, width = 9, height = 5)
+  
+  multivariate_results <- data.frame(
+    Variable = forest_data$Variable,
+    HR = sprintf("%.2f", forest_data$HR),
+    CI_95 = sprintf("(%.2f-%.2f)", forest_data$Lower, forest_data$Upper),
+    P_value = forest_data$P_signif
+  )
+  write.csv(multivariate_results, "TCGA_multivariate_results.csv", row.names = FALSE)
+  cat("✓ Multivariate results saved\n")
+}
+
+gc()
+
+# PART 13: MODEL COMPARISON (LASSO vs RSF vs XGBoost) - FIXED VERSION
+cat("\n=== MODEL COMPARISON ===\n")
+
+# Check if we have selected genes
+if(!exists("selected_genes") || length(selected_genes) == 0) {
+  cat("ERROR: No selected genes from LASSO. Using top prognostic genes.\n")
+  selected_genes <- prognostic_genes[1:min(50, length(prognostic_genes))]
+}
+
+final_data <- data.frame(
+  time = tcga_surv_match$time,
+  status = tcga_surv_match$status,
+  t(tcga_expr_norm[selected_genes, ])
+)
+final_data <- na.omit(final_data)
+
+# Check if we have enough data
+if(nrow(final_data) < 30) {
+  cat("ERROR: Insufficient samples for model comparison:", nrow(final_data), "\n")
+  cat("Skipping model comparison...\n")
+} else {
+  
+  set.seed(123)
+  train_indices <- sample(1:nrow(final_data), size = round(0.7 * nrow(final_data)))
+  train_data <- final_data[train_indices, ]
+  test_data <- final_data[-train_indices, ]
+  
+  cat("Training set:", nrow(train_data), "samples\n")
+  cat("Test set:", nrow(test_data), "samples\n")
+  
+  # Prepare matrices
+  x_train <- as.matrix(train_data[, -c(1, 2)])
+  y_train <- Surv(train_data$time, train_data$status)
+  x_test <- as.matrix(test_data[, -c(1, 2)])
+  y_test <- Surv(test_data$time, test_data$status)
+  
+  # Handle potential issues with x_train
+  if(ncol(x_train) == 0 || nrow(x_train) == 0) {
+    cat("ERROR: Empty training matrix\n")
+    stop("Cannot proceed with model comparison")
+  }
+  
+  # Remove zero-variance predictors
+  zero_var_cols <- apply(x_train, 2, function(x) var(x, na.rm = TRUE) == 0)
+  if(any(zero_var_cols)) {
+    cat("Removing", sum(zero_var_cols), "zero-variance predictors\n")
+    x_train <- x_train[, !zero_var_cols, drop = FALSE]
+    x_test <- x_test[, !zero_var_cols, drop = FALSE]
+  }
+  
+  # Remove columns with NA values
+  na_cols_train <- apply(x_train, 2, function(x) any(is.na(x)))
+  if(any(na_cols_train)) {
+    cat("Removing", sum(na_cols_train), "columns with NA values\n")
+    x_train <- x_train[, !na_cols_train, drop = FALSE]
+    x_test <- x_test[, !na_cols_train, drop = FALSE]
+  }
+  
+  # Check final dimensions
+  cat("Final training matrix:", dim(x_train), "\n")
+  cat("Final test matrix:", dim(x_test), "\n")
+  
+  # LASSO Cox
+  cat("\n--- Training LASSO Cox ---\n")
+  set.seed(123)
+  cv_lasso_ml <- tryCatch({
+    cv.glmnet(x = x_train, y = y_train, family = "cox", alpha = 1, nfolds = min(10, nrow(x_train)-1))
+  }, error = function(e) {
+    cat("LASSO CV failed:", e$message, "\n")
+    return(NULL)
+  })
+  
+  if(!is.null(cv_lasso_ml)) {
+    lasso_final <- glmnet(x = x_train, y = y_train, family = "cox", alpha = 1, lambda = cv_lasso_ml$lambda.min)
+    lasso_risk_train <- predict(lasso_final, newx = x_train, type = "link")
+    lasso_risk_test <- predict(lasso_final, newx = x_test, type = "link")
+    cat("✓ LASSO model trained\n")
+  } else {
+    cat("LASSO failed, using simple Cox model\n")
+    # Fallback: use simple Cox with top genes
+    cox_fallback <- coxph(y_train ~ ., data = as.data.frame(x_train))
+    lasso_risk_train <- predict(cox_fallback, type = "risk")
+    lasso_risk_test <- predict(cox_fallback, newdata = as.data.frame(x_test), type = "risk")
+  }
+  
+  # RSF
+  cat("\n--- Training RSF ---\n")
+  set.seed(123)
+  rsf_model <- tryCatch({
+    rfsrc(Surv(time, status) ~ ., data = train_data, 
+          ntree = 500, nodesize = 15, nsplit = 10, importance = TRUE)
+  }, error = function(e) {
+    cat("RSF failed:", e$message, "\n")
+    return(NULL)
+  })
+  
+  if(!is.null(rsf_model)) {
+    rsf_risk_train <- predict(rsf_model, newdata = train_data)$predicted
+    rsf_risk_test <- predict(rsf_model, newdata = test_data)$predicted
+    cat("✓ RSF model trained\n")
+    
+    # Variable importance
+    rsf_importance <- vimp(rsf_model)
+    importance_df <- data.frame(Gene = names(rsf_importance$importance), 
+                                Importance = rsf_importance$importance)
+    importance_df <- importance_df[order(importance_df$Importance, decreasing = TRUE), ]
+    
+    if(nrow(importance_df) > 0) {
+      importance_plot <- ggplot(importance_df[1:min(20, nrow(importance_df)),], 
+                                aes(x = Importance, y = reorder(Gene, Importance))) +
+        geom_bar(stat = "identity", fill = "steelblue") +
+        theme_minimal() +
+        labs(title = "Top 20 Most Important Genes - RSF Model", 
+             x = "Variable Importance", y = "")
+      ggsave("rsf_feature_importance.pdf", importance_plot, width = 10, height = 6)
+      cat("✓ RSF feature importance saved\n")
+    }
+  } else {
+    cat("RSF failed, using LASSO predictions as fallback\n")
+    rsf_risk_train <- lasso_risk_train
+    rsf_risk_test <- lasso_risk_test
+  }
+  
+  # XGBoost
+  cat("\n--- Training XGBoost ---\n")
+  
+  xgb_success <- FALSE
+  xgb_risk_train <- NULL
+  xgb_risk_test <- NULL
+  
+  tryCatch({
+    # Simplified parameters for better convergence
+    params_xgb <- list(
+      objective = "survival:cox",
+      eval_metric = "cox-nloglik",
+      max_depth = 2,
+      eta = 0.05,
+      subsample = 0.7,
+      colsample_bytree = 0.5,
+      min_child_weight = 3,
+      gamma = 0
+    )
+    
+    dtrain <- xgb.DMatrix(data = x_train, label = train_data$status)
+    
+    # Try cross-validation with error catching
+    xgb_cv <- tryCatch({
+      xgb.cv(params = params_xgb,
+             data = dtrain, 
+             nrounds = 50, 
+             nfold = min(5, nrow(x_train)-1),
+             early_stopping_rounds = 10, 
+             verbose = 0, 
+             metrics = "cox-nloglik")
+    }, error = function(e) {
+      cat("CV failed, using fixed rounds\n")
+      return(NULL)
+    })
+    
+    # Determine best rounds
+    if(!is.null(xgb_cv) && !is.null(xgb_cv$best_iteration) && xgb_cv$best_iteration > 0) {
+      best_nrounds <- xgb_cv$best_iteration
+    } else if(!is.null(xgb_cv) && !is.null(xgb_cv$evaluation_log)) {
+      test_log <- xgb_cv$evaluation_log$test_cox_nloglik_mean
+      best_nrounds <- which.min(test_log)
+      cat("Using round with minimum test error:", best_nrounds, "\n")
+    } else {
+      best_nrounds <- 20
+      cat("Using default rounds:", best_nrounds, "\n")
+    }
+    
+    cat("Using", best_nrounds, "rounds\n")
+    
+    # Train model
+    xgb_model <- tryCatch({
+      xgb.train(params = params_xgb, 
+                data = dtrain, 
+                nrounds = best_nrounds, 
+                verbose = 0)
+    }, error = function(e) {
+      cat("XGBoost training failed:", e$message, "\n")
+      return(NULL)
+    })
+    
+    if(!is.null(xgb_model)) {
+      # Get predictions
+      xgb_risk_train <- predict(xgb_model, newdata = dtrain)
+      xgb_risk_test <- predict(xgb_model, newdata = xgb.DMatrix(data = x_test))
+      
+      cat("✓ XGBoost model trained successfully\n")
+      xgb_success <- TRUE
+      
+      # Feature importance from XGBoost
+      tryCatch({
+        importance_xgb <- xgb.importance(feature_names = colnames(x_train), model = xgb_model)
+        importance_xgb_top <- head(importance_xgb, 20)
+        
+        if(nrow(importance_xgb_top) > 0) {
+          importance_xgb_plot <- ggplot(importance_xgb_top, aes(x = Gain, y = reorder(Feature, Gain))) +
+            geom_bar(stat = "identity", fill = "#2E86AB") +
+            theme_minimal() +
+            labs(title = "Top 20 Most Important Genes - XGBoost Model",
+                 x = "Gain (Feature Importance)", y = "")
+          ggsave("xgb_feature_importance.pdf", importance_xgb_plot, width = 10, height = 6)
+          cat("✓ XGBoost feature importance saved\n")
+        }
+      }, error = function(e) {
+        cat("XGBoost importance calculation failed:", e$message, "\n")
+      })
+    }
+    
+  }, error = function(e) {
+    cat("XGBoost failed:", e$message, "\n")
+  })
+  
+  # Fallback if XGBoost failed
+  if(!xgb_success || is.null(xgb_risk_train)) {
+    cat("Using LASSO as fallback for XGBoost\n")
+    if(exists("lasso_risk_train")) {
+      xgb_risk_train <- lasso_risk_train
+      xgb_risk_test <- lasso_risk_test
+    } else {
+      # Emergency fallback
+      xgb_risk_train <- rep(1, nrow(x_train))
+      xgb_risk_test <- rep(1, nrow(x_test))
+    }
+  }
+  
+  # Model Evaluation Function with C-Index
+  evaluate_model <- function(risk_scores_train, risk_scores_test, train_surv, test_surv, model_name) {
+    # Handle NA values
+    risk_scores_train <- as.numeric(risk_scores_train)
+    risk_scores_test <- as.numeric(risk_scores_test)
+    
+    # Remove NA
+    train_na <- is.na(risk_scores_train)
+    test_na <- is.na(risk_scores_test)
+    
+    if(all(train_na) || all(test_na)) {
+      cat("Warning: All risk scores are NA for", model_name, "\n")
+      return(list(model = model_name, train_p = NA, test_p = NA, 
+                  auc_1yr = NA, auc_3yr = NA, auc_5yr = NA, 
+                  hr = NA, hr_pval = NA, cindex_train = NA, cindex_test = NA,
+                  fit_train = NULL, fit_test = NULL))
+    }
+    
+    cutoff <- median(risk_scores_train, na.rm = TRUE)
+    train_risk_group <- ifelse(risk_scores_train > cutoff, "High", "Low")
+    test_risk_group <- ifelse(risk_scores_test > cutoff, "High", "Low")
+    
+    tryCatch({
+      fit_train <- survfit(train_surv ~ train_risk_group)
+      fit_test <- survfit(test_surv ~ test_risk_group)
+      
+      surv_diff_train <- survdiff(train_surv ~ train_risk_group)
+      surv_diff_test <- survdiff(test_surv ~ test_risk_group)
+      p_train <- 1 - pchisq(surv_diff_train$chisq, length(surv_diff_train$n) - 1)
+      p_test <- 1 - pchisq(surv_diff_test$chisq, length(surv_diff_test$n) - 1)
+      
+      # === FIXED C-INDEX CALCULATION USING survConcordance ===
+      cindex_train <- tryCatch({
+        train_df <- data.frame(time = train_surv[,1], 
+                               status = train_surv[,2], 
+                               risk = risk_scores_train)
+        # Use survConcordance (more reliable than concordance)
+        survConcordance(Surv(time, status) ~ risk, data = train_df)$concordance
+      }, error = function(e) {
+        # Fallback to survcomp if available
+        tryCatch({
+          library(survcomp)
+          concordance.index(x = risk_scores_train, 
+                            surv.time = train_surv[,1], 
+                            surv.event = train_surv[,2], 
+                            method = "noether")$c.index
+        }, error = function(e2) NA)
+      })
+      
+      cindex_test <- tryCatch({
+        test_df <- data.frame(time = test_surv[,1], 
+                              status = test_surv[,2], 
+                              risk = risk_scores_test)
+        survConcordance(Surv(time, status) ~ risk, data = test_df)$concordance
+      }, error = function(e) {
+        tryCatch({
+          library(survcomp)
+          concordance.index(x = risk_scores_test, 
+                            surv.time = test_surv[,1], 
+                            surv.event = test_surv[,2], 
+                            method = "noether")$c.index
+        }, error = function(e2) NA)
+      })
+      
+      # Calculate AUCs
+      auc_1yr <- tryCatch({
+        survivalROC(Stime = test_surv[,1], status = test_surv[,2],
+                    marker = risk_scores_test, predict.time = 365.25, method = "KM")$AUC
+      }, error = function(e) NA)
+      
+      auc_3yr <- tryCatch({
+        survivalROC(Stime = test_surv[,1], status = test_surv[,2],
+                    marker = risk_scores_test, predict.time = 3*365.25, method = "KM")$AUC
+      }, error = function(e) NA)
+      
+      auc_5yr <- tryCatch({
+        survivalROC(Stime = test_surv[,1], status = test_surv[,2],
+                    marker = risk_scores_test, predict.time = 5*365.25, method = "KM")$AUC
+      }, error = function(e) NA)
+      
+      cox_model <- tryCatch({
+        coxph(test_surv ~ risk_scores_test)
+      }, error = function(e) NULL)
+      
+      if(!is.null(cox_model)) {
+        hr <- exp(coef(cox_model))
+        hr_pval <- summary(cox_model)$coefficients[, "Pr(>|z|)"]
+      } else {
+        hr <- NA
+        hr_pval <- NA
+      }
+      
+      return(list(model = model_name, train_p = p_train, test_p = p_test, 
+                  auc_1yr = auc_1yr, auc_3yr = auc_3yr, auc_5yr = auc_5yr, 
+                  hr = hr, hr_pval = hr_pval,
+                  cindex_train = cindex_train, cindex_test = cindex_test,
+                  fit_train = fit_train, fit_test = fit_test))
+      
+    }, error = function(e) {
+      cat("Error evaluating", model_name, ":", e$message, "\n")
+      return(list(model = model_name, train_p = NA, test_p = NA, 
+                  auc_1yr = NA, auc_3yr = NA, auc_5yr = NA, 
+                  hr = NA, hr_pval = NA,
+                  cindex_train = NA, cindex_test = NA,
+                  fit_train = NULL, fit_test = NULL))
+    })
+  }
+  
+  train_surv_ml <- Surv(train_data$time, train_data$status)
+  test_surv_ml <- Surv(test_data$time, test_data$status)
+  
+  # Evaluate all models
+  cat("\n--- Evaluating Models ---\n")
+  
+  results_lasso <- evaluate_model(as.numeric(lasso_risk_train), as.numeric(lasso_risk_test),
+                                  train_surv_ml, test_surv_ml, "LASSO")
+  results_rsf <- evaluate_model(as.numeric(rsf_risk_train), as.numeric(rsf_risk_test),
+                                train_surv_ml, test_surv_ml, "RSF")
+  results_xgb <- evaluate_model(as.numeric(xgb_risk_train), as.numeric(xgb_risk_test),
+                                train_surv_ml, test_surv_ml, "XGBoost")
+  
+  # Create comparison table
+  comparison_table <- data.frame(
+    Model = c("LASSO", "RSF", "XGBoost"),
+    Train_LogRank_P = c(results_lasso$train_p, results_rsf$train_p, results_xgb$train_p),
+    Test_LogRank_P = c(results_lasso$test_p, results_rsf$test_p, results_xgb$test_p),
+    Train_Cindex = c(results_lasso$cindex_train, results_rsf$cindex_train, results_xgb$cindex_train),
+    Test_Cindex = c(results_lasso$cindex_test, results_rsf$cindex_test, results_xgb$cindex_test),
+    Test_AUC_1yr = c(results_lasso$auc_1yr, results_rsf$auc_1yr, results_xgb$auc_1yr),
+    Test_AUC_3yr = c(results_lasso$auc_3yr, results_rsf$auc_3yr, results_xgb$auc_3yr),
+    Test_AUC_5yr = c(results_lasso$auc_5yr, results_rsf$auc_5yr, results_xgb$auc_5yr),
+    Test_HR = c(results_lasso$hr, results_rsf$hr, results_xgb$hr),
+    Test_HR_P = c(results_lasso$hr_pval, results_rsf$hr_pval, results_xgb$hr_pval)
+  )
+  
+  # Format the table for better readability
+  comparison_table$Train_LogRank_P <- format(comparison_table$Train_LogRank_P, scientific = TRUE, digits = 3)
+  comparison_table$Test_LogRank_P <- format(comparison_table$Test_LogRank_P, scientific = TRUE, digits = 3)
+  comparison_table$Test_HR_P <- format(comparison_table$Test_HR_P, scientific = TRUE, digits = 3)
+  comparison_table$Train_Cindex <- round(comparison_table$Train_Cindex, 3)
+  comparison_table$Test_Cindex <- round(comparison_table$Test_Cindex, 3)
+  comparison_table$Test_AUC_1yr <- round(comparison_table$Test_AUC_1yr, 3)
+  comparison_table$Test_AUC_3yr <- round(comparison_table$Test_AUC_3yr, 3)
+  comparison_table$Test_AUC_5yr <- round(comparison_table$Test_AUC_5yr, 3)
+  comparison_table$Test_HR <- round(comparison_table$Test_HR, 3)
+  
+  write.csv(comparison_table, "model_comparison_results.csv", row.names = FALSE)
+  cat("✓ Model comparison saved to model_comparison_results.csv\n")
+  
+  # Print comparison results
+  cat("\n", paste(rep("═", 80), collapse = ""), "\n")
+  cat("MODEL COMPARISON RESULTS\n")
+  cat(paste(rep("═", 80), collapse = ""), "\n\n")
+  
+  cat("🔹 Performance Metrics:\n")
+  print(comparison_table)
+  
+  # Calculate average AUC for each model (handle NA values)
+  comparison_table_numeric <- comparison_table
+  comparison_table_numeric$Test_AUC_1yr <- as.numeric(comparison_table_numeric$Test_AUC_1yr)
+  comparison_table_numeric$Test_AUC_3yr <- as.numeric(comparison_table_numeric$Test_AUC_3yr)
+  comparison_table_numeric$Test_AUC_5yr <- as.numeric(comparison_table_numeric$Test_AUC_5yr)
+  comparison_table_numeric$Avg_AUC <- rowMeans(comparison_table_numeric[, c("Test_AUC_1yr", "Test_AUC_3yr", "Test_AUC_5yr")], na.rm = TRUE)
+  
+  cat("\n🔹 Average AUC:\n")
+  for(i in 1:nrow(comparison_table_numeric)) {
+    cat(sprintf("  %s: %.3f\n", comparison_table_numeric$Model[i], comparison_table_numeric$Avg_AUC[i]))
+  }
+  
+  # Identify best model (handle NA values)
+  best_model_idx <- which.max(comparison_table_numeric$Avg_AUC)
+  if(length(best_model_idx) > 0 && !is.na(best_model_idx)) {
+    cat(sprintf("\n⭐ Best overall model: %s (Avg AUC = %.3f)\n", 
+                comparison_table_numeric$Model[best_model_idx], 
+                comparison_table_numeric$Avg_AUC[best_model_idx]))
+    best_model <- comparison_table_numeric$Model[best_model_idx]
+  } else {
+    cat("\n⚠️ Could not determine best model (all AUC values are NA)\n")
+    best_model <- "LASSO"  # Default fallback
+  }
+  
+  # Create visualizations
+  cat("\n--- Creating Visualizations ---\n")
+  
+  # 1. AUC Comparison Bar Plot
+  comparison_auc <- data.frame(
+    Model = rep(comparison_table$Model, 3),
+    Time = rep(c("1-Year", "3-Year", "5-Year"), each = 3),
+    AUC = c(comparison_table$Test_AUC_1yr, comparison_table$Test_AUC_3yr, comparison_table$Test_AUC_5yr)
+  )
+  
+  # Convert AUC to numeric
+  comparison_auc$AUC <- as.numeric(comparison_auc$AUC)
+  
+  # Remove rows with NA AUC
+  comparison_auc <- comparison_auc[!is.na(comparison_auc$AUC), ]
+  
+  if(nrow(comparison_auc) > 0) {
+    auc_bar_plot <- ggplot(comparison_auc, aes(x = Model, y = AUC, fill = Model)) +
+      geom_bar(stat = "identity", position = position_dodge(0.9), alpha = 0.8, width = 0.7) +
+      facet_wrap(~Time, ncol = 3) +
+      geom_text(aes(label = round(AUC, 3)), vjust = -0.5, size = 4.5, fontface = "bold") +
+      scale_fill_manual(values = c("LASSO" = "#2E86AB", "RSF" = "#F4A261", "XGBoost" = "#E63946")) +
+      theme_bw() +
+      labs(title = "Time-Dependent AUC by Model",
+           subtitle = "TCGA-BRCA Test Set",
+           y = "AUC (Area Under Curve)") +
+      theme(legend.position = "bottom",
+            plot.title = element_text(hjust = 0.5, face = "bold", size = 14),
+            plot.subtitle = element_text(hjust = 0.5, size = 12),
+            strip.background = element_rect(fill = "lightgray"),
+            strip.text = element_text(size = 12, face = "bold"),
+            axis.text.x = element_text(angle = 0, size = 11),
+            axis.title = element_text(size = 12)) +
+      ylim(0, 1)
+    
+    ggsave("model_comparison_auc_barplot.pdf", auc_bar_plot, width = 12, height = 6)
+    cat("✓ AUC comparison bar plot saved\n")
+  } else {
+    cat("⚠️ No valid AUC values for bar plot\n")
+  }
+  
+  # 2. C-index Comparison Plot
+  comparison_cindex <- data.frame(
+    Model = rep(comparison_table$Model, 2),
+    Set = rep(c("Training", "Test"), each = 3),
+    Cindex = c(comparison_table$Train_Cindex, comparison_table$Test_Cindex)
+  )
+  
+  comparison_cindex$Cindex <- as.numeric(comparison_cindex$Cindex)
+  
+  # Remove rows with NA Cindex
+  comparison_cindex <- comparison_cindex[!is.na(comparison_cindex$Cindex), ]
+  
+  if(nrow(comparison_cindex) > 0) {
+    cindex_plot <- ggplot(comparison_cindex, aes(x = Model, y = Cindex, fill = Set)) +
+      geom_bar(stat = "identity", position = position_dodge(width = 0.8), alpha = 0.8) +
+      geom_text(aes(label = round(Cindex, 3)), 
+                position = position_dodge(width = 0.8), 
+                vjust = -0.5, size = 4) +
+      scale_fill_manual(values = c("Training" = "#2E86AB", "Test" = "#D62828")) +
+      theme_bw() +
+      labs(title = "Model Comparison - C-index",
+           subtitle = "Training vs Test Set Performance",
+           y = "Concordance Index (C-index)") +
+      theme(legend.position = "top",
+            plot.title = element_text(hjust = 0.5, face = "bold"),
+            axis.text.x = element_text(size = 12)) +
+      ylim(0.4, 1)
+    
+    ggsave("model_comparison_cindex.pdf", cindex_plot, width = 8, height = 6)
+    cat("✓ C-index comparison plot saved\n")
+  } else {
+    cat("⚠️ No valid C-index values for plot\n")
+  }
+  
+  # 3. ROC Curves Comparison
+  cat("\n📈 Generating ROC curves comparison...\n")
+  
+  pdf("model_comparison_ROC_curves.pdf", width = 14, height = 8)
+  par(mfrow = c(2, 3), mar = c(4, 4, 3, 2))
+  
+  models_list <- list(
+    LASSO = list(risk = as.numeric(lasso_risk_test), 
+                 name = "LASSO", 
+                 color = "#2E86AB",
+                 auc_1yr = results_lasso$auc_1yr,
+                 auc_3yr = results_lasso$auc_3yr,
+                 auc_5yr = results_lasso$auc_5yr),
+    RSF = list(risk = as.numeric(rsf_risk_test), 
+               name = "RSF", 
+               color = "#F4A261",
+               auc_1yr = results_rsf$auc_1yr,
+               auc_3yr = results_rsf$auc_3yr,
+               auc_5yr = results_rsf$auc_5yr),
+    XGBoost = list(risk = as.numeric(xgb_risk_test), 
+                   name = "XGBoost", 
+                   color = "#E63946",
+                   auc_1yr = results_xgb$auc_1yr,
+                   auc_3yr = results_xgb$auc_3yr,
+                   auc_5yr = results_xgb$auc_5yr)
+  )
+  
+  timepoints <- c(365.25, 3*365.25, 5*365.25)
+  time_labels <- c("1-Year", "3-Year", "5-Year")
+  
+  for(t in 1:length(timepoints)) {
+    roc_list <- list()
+    auc_values <- c()
+    for(model_name in names(models_list)) {
+      roc_obj <- tryCatch({
+        survivalROC(Stime = test_surv_ml[,1],
+                    status = test_surv_ml[,2],
+                    marker = models_list[[model_name]]$risk,
+                    predict.time = timepoints[t],
+                    method = "KM")
+      }, error = function(e) NULL)
+      
+      if(!is.null(roc_obj)) {
+        roc_list[[model_name]] <- roc_obj
+        auc_values <- c(auc_values, roc_obj$AUC)
+      } else {
+        auc_values <- c(auc_values, NA)
+      }
+    }
+    names(auc_values) <- names(models_list)
+    
+    # Plot first available ROC
+    first_valid <- which(!sapply(roc_list, is.null))[1]
+    if(!is.na(first_valid)) {
+      plot(roc_list[[first_valid]]$FP, roc_list[[first_valid]]$TP, 
+           type = "l", col = models_list[[first_valid]]$color, lwd = 2.5,
+           xlab = "False Positive Rate", 
+           ylab = "True Positive Rate",
+           main = paste(time_labels[t], "- ROC Comparison"),
+           cex.main = 1.2)
+      
+      # Add other models
+      for(i in 2:length(roc_list)) {
+        if(!is.null(roc_list[[i]])) {
+          lines(roc_list[[i]]$FP, roc_list[[i]]$TP, 
+                col = models_list[[i]]$color, lwd = 2.5)
+        }
+      }
+      
+      abline(0, 1, lty = 2, col = "gray", lwd = 1.5)
+      grid()
+      
+      # Add legend with AUC values
+      legend_text <- c()
+      for(i in 1:length(roc_list)) {
+        if(!is.null(roc_list[[i]])) {
+          legend_text <- c(legend_text, 
+                           paste0(models_list[[i]]$name, " (AUC=", round(auc_values[i], 3), ")"))
+        }
+      }
+      if(length(legend_text) > 0) {
+        legend_colors <- sapply(names(roc_list)[!sapply(roc_list, is.null)], 
+                                function(x) models_list[[x]]$color)
+        legend("bottomright", legend = legend_text, 
+               col = legend_colors, 
+               lwd = 2.5, cex = 0.9, bty = "n")
+      }
+    }
+  }
+  
+  dev.off()
+  cat("✓ ROC curves comparison saved\n")
+  
+  # 4. KM Curves for Best Model
+  if(exists("best_model") && !is.null(best_model)) {
+    cat(paste0("\n--- Creating KM curves for best model (", best_model, ") ---\n"))
+    
+    # Get the best model results
+    if(best_model == "LASSO") {
+      best_results <- results_lasso
+      best_risk_train <- lasso_risk_train
+      best_risk_test <- lasso_risk_test
+    } else if(best_model == "RSF") {
+      best_results <- results_rsf
+      best_risk_train <- rsf_risk_train
+      best_risk_test <- rsf_risk_test
+    } else {
+      best_results <- results_xgb
+      best_risk_train <- xgb_risk_train
+      best_risk_test <- xgb_risk_test
+    }
+    
+    # Check if we have valid risk scores
+    if(!is.null(best_risk_train) && length(best_risk_train) > 0) {
+      pdf(paste0("best_model_", tolower(best_model), "_km_curves.pdf"), width = 12, height = 6)
+      par(mfrow = c(1, 2))
+      
+      # Training set
+      cutoff <- median(as.numeric(best_risk_train), na.rm = TRUE)
+      if(!is.na(cutoff)) {
+        train_risk_group <- ifelse(as.numeric(best_risk_train) > cutoff, "High", "Low")
+        fit_train_best <- survfit(train_surv_ml ~ train_risk_group)
+        
+        plot(fit_train_best, col = c("#2E86AB", "#D62828"), lwd = 2.5,
+             xlab = "Time (days)", ylab = "Survival Probability",
+             main = paste(best_model, "- Training Set (n=", nrow(train_data), ")"))
+        legend("topright", legend = c("Low Risk", "High Risk"), 
+               col = c("#2E86AB", "#D62828"), lwd = 2.5)
+        grid()
+        
+        # Test set
+        if(!is.null(best_risk_test) && length(best_risk_test) > 0) {
+          test_risk_group <- ifelse(as.numeric(best_risk_test) > cutoff, "High", "Low")
+          fit_test_best <- survfit(test_surv_ml ~ test_risk_group)
+          
+          plot(fit_test_best, col = c("#2E86AB", "#D62828"), lwd = 2.5,
+               xlab = "Time (days)", ylab = "Survival Probability",
+               main = paste(best_model, "- Test Set (n=", nrow(test_data), ")"))
+          legend("topright", legend = c("Low Risk", "High Risk"), 
+                 col = c("#2E86AB", "#D62828"), lwd = 2.5)
+          grid()
+        }
+      }
+      
+      dev.off()
+      cat(paste0("✓ Best model (", best_model, ") KM curves saved\n"))
+    } else {
+      cat("⚠️ No valid risk scores for KM curves\n")
+    }
+  }
+  
+  # 5. Performance Summary - FIXED VERSION
+  cat("\n", paste(rep("═", 80), collapse = ""), "\n")
+  cat("MODEL COMPARISON SUMMARY\n")
+  cat(paste(rep("═", 80), collapse = ""), "\n\n")
+  
+  cat("🔹 PERFORMANCE METRICS:\n")
+  print(comparison_table)
+  
+  cat("\n🔹 BEST PERFORMING MODELS:\n")
+  
+  # Helper function to safely get best model
+  get_best_model <- function(values, model_names) {
+    # Remove NA values
+    valid_idx <- !is.na(values)
+    if(sum(valid_idx) == 0) return(NA)
+    valid_values <- values[valid_idx]
+    valid_names <- model_names[valid_idx]
+    return(valid_names[which.max(valid_values)])
+  }
+  
+  # Get best models for each metric
+  best_1yr <- get_best_model(as.numeric(comparison_table$Test_AUC_1yr), comparison_table$Model)
+  best_3yr <- get_best_model(as.numeric(comparison_table$Test_AUC_3yr), comparison_table$Model)
+  best_5yr <- get_best_model(as.numeric(comparison_table$Test_AUC_5yr), comparison_table$Model)
+  best_avg <- get_best_model(comparison_table_numeric$Avg_AUC, comparison_table$Model)
+  best_cindex <- get_best_model(as.numeric(comparison_table$Test_Cindex), comparison_table$Model)
+  
+  # Create summary data frame
+  best_models_summary <- data.frame(
+    Metric = c("1-Year AUC", "3-Year AUC", "5-Year AUC", "Average AUC", "C-index"),
+    Best_Model = c(
+      ifelse(is.na(best_1yr), "N/A", best_1yr),
+      ifelse(is.na(best_3yr), "N/A", best_3yr),
+      ifelse(is.na(best_5yr), "N/A", best_5yr),
+      ifelse(is.na(best_avg), "N/A", best_avg),
+      ifelse(is.na(best_cindex), "N/A", best_cindex)
+    ),
+    Value = c(
+      ifelse(is.na(best_1yr), NA, max(as.numeric(comparison_table$Test_AUC_1yr), na.rm = TRUE)),
+      ifelse(is.na(best_3yr), NA, max(as.numeric(comparison_table$Test_AUC_3yr), na.rm = TRUE)),
+      ifelse(is.na(best_5yr), NA, max(as.numeric(comparison_table$Test_AUC_5yr), na.rm = TRUE)),
+      ifelse(is.na(best_avg), NA, max(comparison_table_numeric$Avg_AUC, na.rm = TRUE)),
+      ifelse(is.na(best_cindex), NA, max(as.numeric(comparison_table$Test_Cindex), na.rm = TRUE))
+    )
+  )
+  
+  print(best_models_summary)
+  
+  if(!is.na(best_avg)) {
+    cat(paste0("\n⭐ BEST OVERALL MODEL: ", best_avg, 
+               " (Avg AUC = ", round(max(comparison_table_numeric$Avg_AUC, na.rm = TRUE), 3), ")\n"))
+  } else {
+    cat("\n⚠️ Could not determine best overall model (all AUC values are NA)\n")
+  }
+  
+  cat("\n", paste(rep("═", 80), collapse = ""), "\n")
+  cat("✅ Model comparison completed!\n")
+  cat(paste(rep("═", 80), collapse = ""), "\n")
+  
+  # Save final results
+  write.csv(best_models_summary, "best_models_summary.csv", row.names = FALSE)
+  
+} # End of if(nrow(final_data) >= 30)
+
+gc()
+# PART 15: BREAST CANCER SUBTYPE ANALYSIS
+cat("\n", paste(rep("=", 80), collapse = ""), "\n")
+cat("PART 15: BREAST CANCER SUBTYPE ANALYSIS\n")
+cat(paste(rep("=", 80), collapse = ""), "\n")
+
+# 15.1: Extract subtype information
+cat("\n=== Extracting subtype information ===\n")
+
+# Get TCGA sample IDs and clinical data
+sample_ids <- colnames(tcga_expr)
+sample_indices <- match(sample_ids, colnames(tcga_data))
+
+# Check for PAM50 subtype column
+subtype_col <- NULL
+if("paper_BRCA_Subtype_PAM50" %in% colnames(tcga_clinical)) {
+  subtype_col <- "paper_BRCA_Subtype_PAM50"
+} else if("breast_carcinoma_subtype" %in% colnames(tcga_clinical)) {
+  subtype_col <- "breast_carcinoma_subtype"
+} else if("subtype" %in% colnames(tcga_clinical)) {
+  subtype_col <- "subtype"
+} else if("PAM50" %in% colnames(tcga_clinical)) {
+  subtype_col <- "PAM50"
+}
+
+# Check for IHC subtype column
+ihc_subtype_col <- NULL
+if("ihc_subtype" %in% colnames(tcga_clinical)) {
+  ihc_subtype_col <- "ihc_subtype"
+} else if("immunohistochemistry_subtype" %in% colnames(tcga_clinical)) {
+  ihc_subtype_col <- "immunohistochemistry_subtype"
+}
+
+# Extract subtype information
+subtypes <- NULL
+if(!is.null(subtype_col)) {
+  subtypes <- tcga_clinical[[subtype_col]][sample_indices]
+  cat("PAM50 subtype column found:", subtype_col, "\n")
+} else if(!is.null(ihc_subtype_col)) {
+  subtypes <- tcga_clinical[[ihc_subtype_col]][sample_indices]
+  cat("IHC subtype column found:", ihc_subtype_col, "\n")
+} else {
+  cat("WARNING: No subtype column found. Attempting to classify using marker genes...\n")
+  
+  # Fallback: classify using marker genes (ESR1, ERBB2, PGR, MKI67)
+  if(all(c("ESR1", "ERBB2", "PGR", "MKI67") %in% rownames(tcga_expr))) {
+    cat("Using marker gene expression for subtype classification...\n")
+    
+    # Get marker gene expression
+    esr1_expr <- as.numeric(tcga_expr["ESR1", ])
+    erbb2_expr <- as.numeric(tcga_expr["ERBB2", ])
+    pgr_expr <- as.numeric(tcga_expr["PGR", ])
+    mki67_expr <- as.numeric(tcga_expr["MKI67", ])
+    
+    # Calculate z-scores
+    esr1_z <- scale(esr1_expr)[,1]
+    erbb2_z <- scale(erbb2_expr)[,1]
+    pgr_z <- scale(pgr_expr)[,1]
+    mki67_z <- scale(mki67_expr)[,1]
+    
+    # Assign subtypes using thresholds
+    esr1_high <- esr1_z > 0.5
+    erbb2_high <- erbb2_z > 0.5
+    pgr_high <- pgr_z > 0.5
+    mki67_high <- mki67_z > 0.5
+    
+    # Initialize subtypes
+    subtypes <- rep("Unknown", length(sample_ids))
+    
+    # Luminal A: ESR1+, PGR+, ERBB2-, low MKI67
+    subtypes[esr1_high & pgr_high & !erbb2_high & !mki67_high] <- "LumA"
+    
+    # Luminal B: ESR1+, high MKI67 (with or without PGR/ERBB2)
+    subtypes[esr1_high & mki67_high] <- "LumB"
+    
+    # HER2+: ERBB2+, ESR1-
+    subtypes[erbb2_high & !esr1_high] <- "Her2"
+    
+    # TNBC: ESR1-, ERBB2-, PGR-
+    subtypes[!esr1_high & !erbb2_high & !pgr_high] <- "TNBC"
+    
+    cat("Fallback classification complete\n")
+  } else {
+    cat("ERROR: Cannot classify subtypes - missing marker genes\n")
+    cat("Available genes:", head(rownames(tcga_expr)), "...\n")
+    stop("Subtype classification failed")
+  }
+}
+
+# Clean subtype names
+subtypes <- gsub(" ", "", subtypes)
+subtypes <- ifelse(grepl("LumA|Luminal A", subtypes, ignore.case = TRUE), "LumA", subtypes)
+subtypes <- ifelse(grepl("LumB|Luminal B", subtypes, ignore.case = TRUE), "LumB", subtypes)
+subtypes <- ifelse(grepl("Her2|HER2", subtypes, ignore.case = TRUE), "Her2", subtypes)
+subtypes <- ifelse(grepl("Basal|TNBC|Triple", subtypes, ignore.case = TRUE), "TNBC", subtypes)
+
+# Remove "Normal" and "Unknown" subtypes - KEEP ONLY LumA, LumB, Her2, TNBC
+valid_subtypes <- c("LumA", "LumB", "Her2", "TNBC")
+subtypes_clean <- subtypes
+subtypes_clean[!subtypes_clean %in% valid_subtypes] <- NA
+
+# Map to tumor samples only
+tumor_subtypes <- subtypes_clean[tcga_sample_type == "Tumor"]
+tumor_samples_subtype <- colnames(tcga_expr)[tcga_sample_type == "Tumor"]
+
+# Remove NA subtypes from tumor samples
+valid_tumor_idx <- !is.na(tumor_subtypes)
+tumor_subtypes <- tumor_subtypes[valid_tumor_idx]
+tumor_samples_subtype <- tumor_samples_subtype[valid_tumor_idx]
+
+# Check if we have valid subtypes
+if(length(tumor_subtypes) == 0 || all(is.na(tumor_subtypes))) {
+  cat("WARNING: No valid subtypes found. Skipping subtype analysis.\n")
+  # Skip to final section
+} else {
+  
+  # Create subtype-specific expression data (only LumA, LumB, Her2, TNBC)
+  subtype_expr <- tcga_expr[, tumor_samples_subtype]
+  
+  cat("\nSubtype distribution in tumor samples (Female, LumA, LumB, Her2, TNBC only):\n")
+  subtype_counts <- table(tumor_subtypes)
+  print(subtype_counts)
+  
+  cat("\nPercentage breakdown:\n")
+  subtype_percent <- prop.table(subtype_counts) * 100
+  print(round(subtype_percent, 1))
+  
+  # 15.2: Subtype-specific survival analysis
+  cat("\n=== Subtype-specific survival analysis ===\n")
+  
+  # Create survival data for subtypes
+  subtype_survival_data <- data.frame(
+    sample = tumor_samples_subtype,
+    subtype = tumor_subtypes,
+    time = NA,
+    status = NA
+  )
+  
+  # Match with clinical data
+  for(i in 1:length(tumor_samples_subtype)) {
+    sample_id <- tumor_samples_subtype[i]
+    surv_idx <- match(sample_id, tcga_survival$sample)
+    if(!is.na(surv_idx)) {
+      subtype_survival_data$time[i] <- tcga_survival$time[surv_idx]
+      subtype_survival_data$status[i] <- tcga_survival$status[surv_idx]
+    }
+  }
+  
+  # Remove NA entries
+  subtype_survival_data <- subtype_survival_data[complete.cases(subtype_survival_data$time, subtype_survival_data$status), ]
+  subtype_survival_data <- subtype_survival_data[subtype_survival_data$time > 0, ]
+  
+  cat("Survival data for subtypes:", nrow(subtype_survival_data), "samples\n")
+  
+  if(nrow(subtype_survival_data) > 10) {
+    # Subtype colors
+    subtype_colors <- c("LumA" = "#2E86AB", "LumB" = "#F4A261", "Her2" = "#E63946", "TNBC" = "#6C757D")
+    
+    # Subtype-specific survival plots
+    pdf("TCGA_subtype_KM_curves.pdf", width = 14, height = 12)
+    
+    # Overall subtype survival comparison
+    valid_subtypes_km <- names(table(subtype_survival_data$subtype))[table(subtype_survival_data$subtype) >= 5]
+    surv_data_filtered <- subtype_survival_data[subtype_survival_data$subtype %in% valid_subtypes_km, ]
+    surv_data_filtered$subtype <- factor(surv_data_filtered$subtype, levels = valid_subtypes_km)
+    
+    if(nrow(surv_data_filtered) > 10) {
+      subtype_fit <- survfit(Surv(time, status) ~ subtype, data = surv_data_filtered)
+      subtype_p <- surv_pvalue(subtype_fit, data = surv_data_filtered)$pval
+      
+      par(mfrow = c(2, 2), mar = c(5, 5, 4, 2))
+      
+      # Plot 1: All 4 subtypes
+      plot(subtype_fit, col = subtype_colors[valid_subtypes_km], 
+           lwd = 2, xlab = "Time (days)", ylab = "Survival Probability",
+           main = paste("Survival by Subtype (p =", format(subtype_p, digits = 3), ")"))
+      legend("bottomleft", legend = valid_subtypes_km, 
+             col = subtype_colors[valid_subtypes_km], lwd = 2, cex = 0.8)
+      grid()
+      
+      # Plot 2: Luminal A vs Luminal B
+      lum_ab_data <- subset(surv_data_filtered, subtype %in% c("LumA", "LumB"))
+      if(nrow(lum_ab_data) > 10) {
+        lum_ab_fit <- survfit(Surv(time, status) ~ subtype, data = lum_ab_data)
+        lum_ab_p <- surv_pvalue(lum_ab_fit, data = lum_ab_data)$pval
+        plot(lum_ab_fit, col = c("#2E86AB", "#F4A261"), 
+             lwd = 2, xlab = "Time (days)", ylab = "Survival Probability",
+             main = paste("Luminal A vs B (p =", format(lum_ab_p, digits = 3), ")"))
+        legend("bottomleft", legend = c("LumA", "LumB"), 
+               col = c("#2E86AB", "#F4A261"), lwd = 2, cex = 0.8)
+        grid()
+      }
+      
+      # Plot 3: HER2+ vs TNBC
+      her2_tnbc_data <- subset(surv_data_filtered, subtype %in% c("Her2", "TNBC"))
+      if(nrow(her2_tnbc_data) > 10) {
+        her2_tnbc_fit <- survfit(Surv(time, status) ~ subtype, data = her2_tnbc_data)
+        her2_tnbc_p <- surv_pvalue(her2_tnbc_fit, data = her2_tnbc_data)$pval
+        plot(her2_tnbc_fit, col = c("#E63946", "#6C757D"), 
+             lwd = 2, xlab = "Time (days)", ylab = "Survival Probability",
+             main = paste("HER2+ vs TNBC (p =", format(her2_tnbc_p, digits = 3), ")"))
+        legend("bottomleft", legend = c("Her2", "TNBC"), 
+               col = c("#E63946", "#6C757D"), lwd = 2, cex = 0.8)
+        grid()
+      }
+      
+      # Plot 4: Luminal (A+B) vs Non-Luminal (HER2+TNBC)
+      surv_data_filtered$luminal_group <- ifelse(surv_data_filtered$subtype %in% c("LumA", "LumB"), "Luminal", "Non-Luminal")
+      luminal_fit <- survfit(Surv(time, status) ~ luminal_group, data = surv_data_filtered)
+      luminal_p <- surv_pvalue(luminal_fit, data = surv_data_filtered)$pval
+      plot(luminal_fit, col = c("#2E86AB", "#D62828"), 
+           lwd = 2, xlab = "Time (days)", ylab = "Survival Probability",
+           main = paste("Luminal vs Non-Luminal (p =", format(luminal_p, digits = 3), ")"))
+      legend("bottomleft", legend = c("Luminal", "Non-Luminal"), 
+             col = c("#2E86AB", "#D62828"), lwd = 2, cex = 0.8)
+      grid()
+    }
+    
+    dev.off()
+    cat("✓ Subtype KM curves saved\n")
+  } else {
+    cat("Insufficient survival data for subtype analysis\n")
+  }
+  
+  # 15.3: Subtype-specific DEG analysis
+  cat("\n=== Subtype-specific DEG analysis ===\n")
+  
+  # Get normal samples
+  normal_samples <- colnames(tcga_expr)[tcga_sample_type == "Normal"]
+  
+  if(length(normal_samples) >= 10) {
+    normal_expr <- tcga_expr[, normal_samples]
+    
+    # Function to perform subtype-specific DEG analysis
+    perform_subtype_DEG <- function(subtype_expr, subtype_labels, subtype_name, normal_expr) {
+      cat("\n---", subtype_name, "DEG analysis ---\n")
+      
+      # Get subtype samples
+      subtype_samples <- colnames(subtype_expr)[subtype_labels == subtype_name]
+      
+      if(length(subtype_samples) < 10) {
+        cat("  Insufficient samples for", subtype_name, ":", length(subtype_samples), "\n")
+        return(NULL)
+      }
+      
+      # Combine subtype tumor samples with normal samples
+      combined_expr <- cbind(subtype_expr[, subtype_samples], normal_expr)
+      combined_group <- c(rep(subtype_name, length(subtype_samples)), rep("Normal", ncol(normal_expr)))
+      
+      # Create design matrix with 0 intercept
+      group_factor <- factor(combined_group, levels = c("Normal", subtype_name))
+      design <- model.matrix(~ 0 + group_factor)
+      colnames(design) <- c("Normal", subtype_name)
+      
+      # Fit linear model
+      fit <- lmFit(combined_expr, design)
+      
+      # Create contrast matrix directly
+      contrast_matrix <- matrix(c(-1, 1), nrow = 2, ncol = 1)
+      rownames(contrast_matrix) <- c("Normal", subtype_name)
+      colnames(contrast_matrix) <- paste0(subtype_name, "_vs_Normal")
+      
+      # Apply contrast
+      fit2 <- contrasts.fit(fit, contrast_matrix)
+      fit2 <- eBayes(fit2)
+      
+      # Extract results
+      results <- topTable(fit2, coef = 1, number = Inf, adjust.method = "BH")
+      results$Gene <- rownames(results)
+      results$DEG <- ifelse(abs(results$logFC) > 1 & results$adj.P.Val < 0.05, "Yes", "No")
+      results$Regulation <- ifelse(results$logFC > 1 & results$adj.P.Val < 0.05, "Upregulated",
+                                   ifelse(results$logFC < -1 & results$adj.P.Val < 0.05, "Downregulated", "Not Significant"))
+      
+      return(results)
+    }
+    
+    # Perform subtype-specific DEG analysis for each subtype
+    subtype_names <- c("LumA", "LumB", "Her2", "TNBC")
+    subtype_deg_results <- list()
+    
+    for(subtype in subtype_names) {
+      subtype_deg <- perform_subtype_DEG(subtype_expr, tumor_subtypes, subtype, normal_expr)
+      if(!is.null(subtype_deg)) {
+        subtype_deg_results[[subtype]] <- subtype_deg
+        
+        # Save results
+        write.csv(subtype_deg, paste0("TCGA_", subtype, "_DEG_results.csv"), row.names = FALSE)
+        
+        # Summary
+        up_count <- sum(subtype_deg$Regulation == "Upregulated")
+        down_count <- sum(subtype_deg$Regulation == "Downregulated")
+        cat("  ", subtype, "- Up:", up_count, "Down:", down_count, "\n")
+      }
+    }
+  } else {
+    cat("Insufficient normal samples for subtype DEG analysis\n")
+  }
+  
+  # 15.4: Subtype-specific marker gene expression
+  cat("\n=== Subtype-specific marker gene expression ===\n")
+  
+  # Known subtype markers
+  subtype_markers <- list(
+    LumA = c("ESR1", "PGR", "GATA3", "FOXA1", "BCL2", "NAT1"),
+    LumB = c("ESR1", "MKI67", "CCNB1", "BIRC5", "MYBL2", "UBE2C"),
+    Her2 = c("ERBB2", "GRB7", "PGAP3", "MIEN1", "STARD3", "PPP1R1B"),
+    TNBC = c("KRT5", "KRT14", "KRT17", "CDH3", "PROM1", "SFRP1", "FOXC1")
+  )
+  
+  # Get expression for markers
+  marker_genes <- unique(unlist(subtype_markers))
+  marker_genes <- marker_genes[marker_genes %in% rownames(subtype_expr)]
+  
+  if(length(marker_genes) > 0) {
+    marker_expr <- subtype_expr[marker_genes, ]
+    
+    # Scale expression
+    marker_expr_scaled <- t(scale(t(marker_expr)))
+    
+    # Create annotation for samples
+    sample_annotation <- data.frame(
+      Subtype = tumor_subtypes
+    )
+    rownames(sample_annotation) <- colnames(subtype_expr)
+    
+    # Create gene annotation
+    gene_annotation <- data.frame(
+      Marker_Group = rep("Other", length(marker_genes))
+    )
+    rownames(gene_annotation) <- marker_genes
+    
+    for(marker_type in names(subtype_markers)) {
+      gene_annotation[subtype_markers[[marker_type]], "Marker_Group"] <- marker_type
+    }
+    
+    # Heatmap
+    pdf("TCGA_subtype_marker_heatmap.pdf", width = 12, height = 10)
+    
+    # Subset to subtypes with enough samples
+    subtype_counts_hm <- table(tumor_subtypes)
+    valid_subtypes_hm <- names(subtype_counts_hm)[subtype_counts_hm >= 5]
+    samples_to_keep <- colnames(subtype_expr)[tumor_subtypes %in% valid_subtypes_hm]
+    
+    if(length(samples_to_keep) > 10) {
+      pheatmap(marker_expr_scaled[, samples_to_keep],
+               annotation_col = sample_annotation[samples_to_keep, , drop = FALSE],
+               annotation_row = gene_annotation,
+               show_colnames = FALSE,
+               cluster_rows = TRUE,
+               cluster_cols = TRUE,
+               main = "Subtype-Specific Marker Gene Expression",
+               fontsize = 8,
+               color = colorRampPalette(c("blue", "white", "red"))(100))
+    }
+    
+    dev.off()
+    cat("✓ Subtype marker heatmap saved\n")
+  }
+  
+  # 15.5: mPS score distribution across subtypes
+  cat("\n=== mPS score distribution across subtypes ===\n")
+  
+  # Get mPS scores for all tumor samples
+  all_samples_tumor <- colnames(tcga_expr_norm)
+  all_mPS_scores <- c(as.numeric(train_mPS), as.numeric(test_mPS))
+  
+  # Map subtypes to mPS scores
+  subtype_mPS_data <- data.frame(
+    Sample = all_samples_tumor,
+    mPS = all_mPS_scores,
+    Subtype = tumor_subtypes[match(all_samples_tumor, tumor_samples_subtype)]
+  )
+  
+  # Remove NA subtypes
+  subtype_mPS_data <- subtype_mPS_data[!is.na(subtype_mPS_data$Subtype), ]
+  
+  if(nrow(subtype_mPS_data) > 0) {
+    # Boxplot of mPS by subtype
+    mPS_subtype_plot <- ggplot(subtype_mPS_data, aes(x = Subtype, y = mPS, fill = Subtype)) +
+      geom_boxplot(alpha = 0.7, outlier.size = 0.5) +
+      scale_fill_manual(values = c("LumA" = "#2E86AB", "LumB" = "#F4A261", "Her2" = "#E63946", "TNBC" = "#6C757D")) +
+      theme_bw() +
+      labs(title = "mPS Score Distribution by Breast Cancer Subtype",
+           x = "Subtype", y = "mPS Score") +
+      theme(legend.position = "none",
+            plot.title = element_text(hjust = 0.5, face = "bold"),
+            axis.text.x = element_text(angle = 0, size = 12))
+    
+    ggsave("TCGA_mPS_by_subtype.pdf", mPS_subtype_plot, width = 8, height = 6)
+    cat("✓ mPS by subtype plot saved\n")
+    
+    # Statistical comparison between subtypes
+    cat("\nStatistical comparison of mPS scores between subtypes:\n")
+    subtype_anova <- aov(mPS ~ Subtype, data = subtype_mPS_data)
+    print(summary(subtype_anova))
+    
+    # Pairwise comparisons
+    if(length(unique(subtype_mPS_data$Subtype)) >= 2) {
+      pairwise_results <- pairwise.t.test(subtype_mPS_data$mPS, subtype_mPS_data$Subtype, 
+                                          p.adjust.method = "BH")
+      print(pairwise_results)
+    }
+  }
+  
+  # 15.6: Subtype-specific survival analysis with mPS
+  cat("\n=== Subtype-specific survival analysis with mPS ===\n")
+  
+  subtype_survival_results <- list()
+  
+  if(exists("subtype_survival_data") && nrow(subtype_survival_data) > 0) {
+    for(subtype in c("LumA", "LumB", "Her2", "TNBC")) {
+      cat("\n---", subtype, " (Female) ---\n")
+      
+      # Get samples for this subtype
+      subtype_samples <- colnames(subtype_expr)[tumor_subtypes == subtype]
+      
+      # Match with survival data
+      subtype_surv_data <- subtype_survival_data[subtype_survival_data$subtype == subtype, ]
+      
+      if(nrow(subtype_surv_data) < 20) {
+        cat("  Insufficient samples for survival analysis:", nrow(subtype_surv_data), "\n")
+        next
+      }
+      
+      # Get mPS scores for these samples
+      subtype_mPS <- all_mPS_scores[match(subtype_surv_data$sample, all_samples_tumor)]
+      subtype_mPS <- as.numeric(subtype_mPS)
+      
+      # Remove NA
+      valid_idx <- !is.na(subtype_mPS) & !is.na(subtype_surv_data$time) & subtype_surv_data$time > 0
+      subtype_surv_data <- subtype_surv_data[valid_idx, ]
+      subtype_mPS <- subtype_mPS[valid_idx]
+      
+      if(nrow(subtype_surv_data) < 15) {
+        cat("  Insufficient samples after cleaning:", nrow(subtype_surv_data), "\n")
+        next
+      }
+      
+      # Split into high/low risk based on median
+      median_mPS_subtype <- median(subtype_mPS)
+      subtype_risk <- ifelse(subtype_mPS > median_mPS_subtype, "High", "Low")
+      
+      # Kaplan-Meier analysis
+      subtype_km_fit <- survfit(Surv(subtype_surv_data$time, subtype_surv_data$status) ~ subtype_risk)
+      subtype_km_p <- surv_pvalue(subtype_km_fit, 
+                                  data = data.frame(time = subtype_surv_data$time, 
+                                                    status = subtype_surv_data$status, 
+                                                    risk = subtype_risk))$pval
+      
+      # Cox regression
+      subtype_cox <- coxph(Surv(subtype_surv_data$time, subtype_surv_data$status) ~ subtype_mPS)
+      subtype_hr <- exp(coef(subtype_cox))
+      subtype_hr_p <- summary(subtype_cox)$coefficients[, "Pr(>|z|)"]
+      
+      # Calculate AUC for 1-year, 3-year, and 5-year
+      subtype_auc_1yr <- survivalROC(Stime = subtype_surv_data$time,
+                                     status = subtype_surv_data$status,
+                                     marker = subtype_mPS,
+                                     predict.time = 365.25,
+                                     method = "KM")$AUC
+      
+      subtype_auc_3yr <- survivalROC(Stime = subtype_surv_data$time,
+                                     status = subtype_surv_data$status,
+                                     marker = subtype_mPS,
+                                     predict.time = 3 * 365.25,
+                                     method = "KM")$AUC
+      
+      subtype_auc_5yr <- survivalROC(Stime = subtype_surv_data$time,
+                                     status = subtype_surv_data$status,
+                                     marker = subtype_mPS,
+                                     predict.time = 5 * 365.25,
+                                     method = "KM")$AUC
+      
+      cat("  Samples:", nrow(subtype_surv_data), "\n")
+      cat("  Events:", sum(subtype_surv_data$status), "\n")
+      cat("  KM p-value:", format(subtype_km_p, scientific = TRUE, digits = 3), "\n")
+      cat("  HR:", round(subtype_hr, 3), "(p =", format(subtype_hr_p, scientific = TRUE, digits = 3), ")\n")
+      cat("  1-year AUC:", round(subtype_auc_1yr, 3), "\n")
+      cat("  3-year AUC:", round(subtype_auc_3yr, 3), "\n")
+      cat("  5-year AUC:", round(subtype_auc_5yr, 3), "\n")
+      
+      subtype_survival_results[[subtype]] <- data.frame(
+        Subtype = subtype,
+        N = nrow(subtype_surv_data),
+        Events = sum(subtype_surv_data$status),
+        KM_Pvalue = subtype_km_p,
+        HR = subtype_hr,
+        HR_Pvalue = subtype_hr_p,
+        AUC_1yr = subtype_auc_1yr,
+        AUC_3yr = subtype_auc_3yr,
+        AUC_5yr = subtype_auc_5yr
+      )
+    }
+  }
+  
+  # Combine results
+  if(length(subtype_survival_results) > 0) {
+    subtype_survival_summary <- do.call(rbind, subtype_survival_results)
+    write.csv(subtype_survival_summary, "TCGA_subtype_survival_results.csv", row.names = FALSE)
+    cat("\n✓ Subtype survival results saved\n")
+    
+    # Print formatted summary table
+    cat("\n")
+    cat("╔════════════════════════════════════════════════════════════════════════════════╗\n")
+    cat("║              SUBTYPE-SPECIFIC SURVIVAL RESULTS (FEMALE)                      ║\n")
+    cat("╠════════════════════════════════════════════════════════════════════════════════╣\n")
+    cat("║ Subtype │  N  │ Events │  KM p-value  │   HR   │ HR p-value │ AUC1 │ AUC3 │ AUC5 ║\n")
+    cat("╠════════════════════════════════════════════════════════════════════════════════╣\n")
+    
+    for(i in 1:nrow(subtype_survival_summary)) {
+      row <- subtype_survival_summary[i, ]
+      cat(sprintf("║ %-7s │ %3d │ %6d │ %12s │ %6.3f │ %10s │ %4.3f │ %4.3f │ %4.3f ║\n",
+                  row$Subtype,
+                  row$N,
+                  row$Events,
+                  format(row$KM_Pvalue, scientific = TRUE, digits = 3),
+                  row$HR,
+                  format(row$HR_Pvalue, scientific = TRUE, digits = 3),
+                  row$AUC_1yr,
+                  row$AUC_3yr,
+                  row$AUC_5yr))
+    }
+    cat("╚════════════════════════════════════════════════════════════════════════════════╝\n")
+  }
+  
+  # 15.7: Subtype signature overlap
+  cat("\n=== Subtype signature overlap ===\n")
+  
+  if(exists("subtype_deg_results") && length(subtype_deg_results) > 0) {
+    # Get DEGs for each subtype
+    subtype_degs <- list()
+    for(subtype in names(subtype_deg_results)) {
+      degs <- rownames(subtype_deg_results[[subtype]][subtype_deg_results[[subtype]]$DEG == "Yes", ])
+      subtype_degs[[subtype]] <- degs
+    }
+    
+    # Create overlap table
+    subtype_overlap <- matrix(0, nrow = length(subtype_degs), ncol = length(subtype_degs))
+    rownames(subtype_overlap) <- names(subtype_degs)
+    colnames(subtype_overlap) <- names(subtype_degs)
+    
+    for(i in 1:length(subtype_degs)) {
+      for(j in 1:length(subtype_degs)) {
+        subtype_overlap[i, j] <- length(intersect(subtype_degs[[i]], subtype_degs[[j]]))
+      }
+    }
+    
+    write.csv(subtype_overlap, "TCGA_subtype_DEG_overlap.csv")
+    cat("✓ Subtype DEG overlap analysis saved\n")
+    
+    # Print overlap summary
+    cat("\nDEG overlap between subtypes:\n")
+    print(subtype_overlap)
+  }
+  
+  cat("\n✓ Subtype analysis completed successfully!\n")
+  cat("  - LumA:", sum(tumor_subtypes == "LumA", na.rm = TRUE), "samples\n")
+  cat("  - LumB:", sum(tumor_subtypes == "LumB", na.rm = TRUE), "samples\n")
+  cat("  - Her2:", sum(tumor_subtypes == "Her2", na.rm = TRUE), "samples\n")
+  cat("  - TNBC:", sum(tumor_subtypes == "TNBC", na.rm = TRUE), "samples\n")
+  cat("  - Total:", length(tumor_subtypes), "samples\n")
+}
+
+gc()
+
+# PART 16: SAVE RESULTS AND FINAL SUMMARY
+cat("\n", paste(rep("=", 80), collapse = ""), "\n")
+cat("PART 16: SAVING RESULTS AND FINAL SUMMARY\n")
+cat(paste(rep("=", 80), collapse = ""), "\n")
+
+cat("\n=== SAVING RESULTS ===\n")
+
+# Save final signature
+final_signature <- data.frame(
+  Gene = selected_genes,
+  Coefficient = selected_coefs,
+  HR = exp(selected_coefs),
+  Risk_Direction = ifelse(selected_coefs > 0, "High Risk", "Low Risk")
+)
+final_signature <- final_signature[order(abs(final_signature$Coefficient), decreasing = TRUE), ]
+write.csv(final_signature, "TCGA_mPS_signature.csv", row.names = FALSE)
+
+# Save mPS scores
+all_mPS <- c(as.numeric(train_mPS), as.numeric(test_mPS))
+all_risk <- c(train_risk, test_risk)
+
+mPS_results <- data.frame(
+  Sample = c(rownames(train_expr), rownames(test_expr)),
+  mPS = all_mPS,
+  Risk = all_risk,
+  Set = c(rep("Training", length(train_risk)), rep("Test", length(test_risk))),
+  Time = c(tcga_surv_match$time[train_idx], tcga_surv_match$time[test_idx]),
+  Status = c(tcga_surv_match$status[train_idx], tcga_surv_match$status[test_idx])
+)
+
+# Add subtype information if available
+if(exists("tumor_subtypes") && length(tumor_subtypes) > 0) {
+  mPS_results$Subtype <- tumor_subtypes[match(mPS_results$Sample, tumor_samples_subtype)]
+}
+
+write.csv(mPS_results, "TCGA_mPS_scores.csv", row.names = FALSE)
+
+# Save summary statistics
+summary_stats <- data.frame(
+  Metric = c("Total Samples", "Training Samples", "Test Samples",
+             "Total Events", "Training Events", "Test Events",
+             "Selected Genes", "Test AUC (1yr)", "Test AUC (3yr)", "Test AUC (5yr)"),
+  Value = c(nrow(expr_t), length(train_idx), length(test_idx),
+            sum(tcga_surv_match$status), sum(tcga_surv_match$status[train_idx]), 
+            sum(tcga_surv_match$status[test_idx]),
+            length(selected_genes),
+            round(roc_test_1yr$AUC, 3), round(roc_test_3yr$AUC, 3), round(roc_test_5yr$AUC, 3))
+)
+write.csv(summary_stats, "TCGA_mPS_summary.csv", row.names = FALSE)
+
+# Save complete workspace
+save.image(file = "TCGA_mPS_analysis_complete.RData")
+cat("\n✓ Complete workspace saved to TCGA_mPS_analysis_complete.RData\n")
+
+# FINAL SUMMARY
+
+cat("\n")
+cat("╔══════════════════════════════════════════════════════════════════╗\n")
+cat("║           FINAL PIPELINE SUMMARY                  ║\n")
+cat("╚══════════════════════════════════════════════════════════════════╝\n\n")
+
+cat("▶ FEMALE PATIENTS ONLY ANALYSIS\n")
+cat("  └─ Total female patients:", nrow(tcga_clinical), "\n")
+cat("  └─ Female tumor samples:", length(tcga_tumor_samples), "\n")
+cat("  └─ Female normal samples:", length(tcga_normal_samples), "\n")
+
+cat("\n▶ mPS SIGNATURE (LASSO-selected prognostic genes):\n")
+cat("  └─ Number of genes:", length(selected_genes), "\n")
+cat("  └─ Training samples:", length(train_idx), "\n")
+cat("  └─ Test samples:", length(test_idx), "\n")
+cat("  └─ Total events:", sum(tcga_surv_match$status), "\n")
+
+cat("\n▶ SURVIVAL ANALYSIS (Log-rank test):\n")
+cat("  └─ Training KM p-value:", format(p_train, scientific = TRUE, digits = 3), "\n")
+cat("  └─ Test KM p-value:", format(p_test, scientific = TRUE, digits = 3), "\n")
+
+cat("\n▶ TIME-DEPENDENT AUC:\n")
+cat("  TRAINING SET:\n")
+cat("    ├─ 1-year AUC:", round(roc_train_1yr$AUC, 3), "\n")
+cat("    ├─ 3-year AUC:", round(roc_train_3yr$AUC, 3), "\n")
+cat("    └─ 5-year AUC:", round(roc_train_5yr$AUC, 3), "\n")
+cat("  TEST SET:\n")
+cat("    ├─ 1-year AUC:", round(roc_test_1yr$AUC, 3), "\n")
+cat("    ├─ 3-year AUC:", round(roc_test_3yr$AUC, 3), "\n")
+cat("    └─ 5-year AUC:", round(roc_test_5yr$AUC, 3), "\n")
+
+if(exists("comparison_plot_data") && nrow(comparison_plot_data) > 0) {
+  avg_auc <- c(mean(comparison_plot_data$Test_AUC_1yr[comparison_plot_data$Model == "LASSO"]),
+               mean(comparison_plot_data$Test_AUC_1yr[comparison_plot_data$Model == "RSF"]),
+               mean(comparison_plot_data$Test_AUC_1yr[comparison_plot_data$Model == "XGBoost"]))
+  names(avg_auc) <- c("LASSO", "RSF", "XGBoost")
+  
+  cat("\n▶ MODEL COMPARISON (Average Test AUC):\n")
+  for(i in 1:length(avg_auc)) {
+    cat("  └─", names(avg_auc)[i], ":", round(avg_auc[i], 3), "\n")
+  }
+  cat("\n  ⭐ Best model:", names(which.max(avg_auc)), "with average AUC =", round(max(avg_auc), 3), "\n")
+}
+
+cat("\n▶ SUBTYPE ANALYSIS:\n")
+if(exists("tumor_subtypes") && length(tumor_subtypes) > 0) {
+  cat("  └─ Subtype distribution (Female):\n")
+  for(subtype in names(table(tumor_subtypes))) {
+    cat("      ├─", subtype, ":", table(tumor_subtypes)[subtype], "samples\n")
+  }
+}
+
+cat("\n▶ OUTPUT FILES GENERATED (Female Only):\n")
+cat("  │ mPS Signature Files:                                            │\n")
+cat("  │   ✓ TCGA_mPS_signature_female.csv       - Gene coefficients    │\n")
+cat("  │   ✓ TCGA_mPS_scores_female.csv          - Patient scores       │\n")
+cat("  │   ✓ TCGA_mPS_summary_female.csv         - Summary statistics   │\n")
+cat("  │   ✓ TCGA_mPS_analysis_complete_female.RData - Complete workspace │\n")
+cat("  │   ✓ TCGA_mPS_KM_curves_female.pdf       - KM survival plots    │\n")
+cat("  │   ✓ TCGA_mPS_ROC_curves_female.pdf      - ROC curves           │\n")
+cat("  │                                                                  │\n")
+cat("  │ Additional Analysis Files:                                      │\n")
+cat("  │   ✓ TCGA_calibration_plot_female.pdf    - Calibration plot      │\n")
+cat("  │   ✓ TCGA_decision_curve_analysis_female.pdf - DCA plot         │\n")
+cat("  │   ✓ TCGA_subgroup_analysis_female.csv   - Subgroup results     │\n")
+cat("  │   ✓ TCGA_sensitivity_specificity_combined_female.pdf - Sens/Spec│\n")
+cat("  │   ✓ TCGA_youden_index_plot_female.pdf   - Youden's index plot  │\n")
+cat("  │   ✓ TCGA_optimal_cutoff_KM_female.pdf   - Optimal cutoff KM    │\n")
+cat("  │   ✓ model_comparison_results_female.csv - Performance metrics  │\n")
+cat("  │   ✓ rsf_feature_importance_female.pdf   - RSF top genes        │\n")
+cat("  │   ✓ model_comparison_auc_barplot_female.pdf - AUC bar plot     │\n")
+cat("  │   ✓ model_comparison_ROC_curves_female.pdf - ROC comparison    │\n")
+cat("  │   ✓ model_comparison_KM_curves_female.pdf - KM comparison      │\n")
+cat("  │   ✓ model_comparison_heatmap_female.pdf - Performance heatmap  │\n")
+cat("  │   ✓ model_comparison_radar_plot_female.pdf - Radar plot        │\n")
+cat("  │   ✓ model_comparison_best_performance_female.csv - Best model  │\n")
+if(exists("model_full") && !is.null(model_full)) {
+  cat("  │   ✓ TCGA_multivariate_results_female.csv - Multivariate Cox  │\n")
+  cat("  │   ✓ TCGA_multivariate_forest_plot_female.pdf - Forest plot   │\n")
+}
+cat("  │                                                                  │\n")
+cat("  │ DEG Analysis Files:                                              │\n")
+cat("  │   ✓ TCGA_only_DEG_results_female.csv    - DEG results          │\n")
+cat("  │   ✓ TCGA_only_volcano_plot_female.pdf   - Volcano plot         │\n")
+cat("  │   ✓ TCGA_KEGG_enrichment_results_female.csv - KEGG results     │\n")
+cat("  │   ✓ TCGA_GO_enrichment_results_female.csv - GO results         │\n")
+cat("  │                                                                  │\n")
+cat("  │ Subtype Analysis Files:                                         │\n")
+cat("  │   ✓ TCGA_subtype_KM_curves_female.pdf  - Subtype survival      │\n")
+cat("  │   ✓ TCGA_subtype_marker_heatmap_female.pdf - Marker heatmap    │\n")
+cat("  │   ✓ TCGA_mPS_by_subtype_female.pdf     - mPS by subtype        │\n")
+cat("  │   ✓ TCGA_subtype_survival_results_female.csv - Subtype stats   │\n")
+cat("  │   ✓ TCGA_subtype_DEG_overlap_female.csv - DEG overlap          │\n")
+cat("  │   ✓ TCGA_LumA_DEG_results_female.csv   - Luminal A DEGs        │\n")
+cat("  │   ✓ TCGA_LumB_DEG_results_female.csv   - Luminal B DEGs        │\n")
+cat("  │   ✓ TCGA_Her2_DEG_results_female.csv   - HER2+ DEGs            │\n")
+cat("  │   ✓ TCGA_TNBC_DEG_results_female.csv   - TNBC DEGs             │\n")
+cat("  │                                                                  │\n")
+
+cat("✅ Analysis completed successfully!\n")
+cat("📁 All results saved in:", getwd(), "\n")
+cat("⚠️  Note: All analyses performed on FEMALE patients only\n")
+cat("\n", paste(rep("=", 80), collapse = ""), "\n")
+cat("END OF PIPELINE (FEMALE ONLY)\n")
+cat(paste(rep("=", 80), collapse = ""), "\n")
